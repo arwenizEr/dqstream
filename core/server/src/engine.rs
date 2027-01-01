@@ -46,6 +46,10 @@ use crate::{
 /// wait doubles. One that ran for the longest wait begins with the first again.
 const RESTART: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(300));
 
+/// Most workers of a pipeline. Each has clients and threads of its own, and all are made before the
+/// memory budget is looked at, so a slip of the keyboard could take down every pipeline.
+const MOST_WORKERS: usize = 256;
+
 /// Collects the providers of a DQStream binary.
 #[derive(Debug, Default)]
 pub struct EngineBuilder {
@@ -161,14 +165,12 @@ pub struct Engine {
 struct Parts {
     /// Name of the pipeline.
     name: String,
-    /// Where the records come from.
-    source: Box<dyn Source>,
+    /// For each worker, where its records come from and its windows and checks. At least one.
+    workers: Vec<(Box<dyn Source>, Processor)>,
     /// The sinks the pipeline waits for, by the name logs call them.
     outputs: Vec<(String, Box<dyn Output>)>,
     /// The optional sinks and the notifiers.
     extras: Vec<Extra>,
-    /// Windows and checks of the pipeline.
-    processor: Processor,
     /// Keeps what has to survive a restart, if a check needs that.
     state: Option<FileStateStore>,
     /// The files the parts write, each with the part that writes it.
@@ -191,13 +193,16 @@ fn within_budget(
     };
     let mut planned = Vec::new();
     for parts in pipelines {
-        let footprint = parts
-            .processor
+        // The workers are all alike.
+        let Some((_, processor)) = parts.workers.first() else {
+            continue;
+        };
+        let footprint = processor
             .footprint(MAX_BATCH as u64)
             .map_err(|e| within(&format!("Pipeline '{}'", parts.name), e))?;
         planned.push(budget::Pipeline {
             name: &parts.name,
-            source: parts.source.as_ref(),
+            sources: parts.workers.iter().map(|(s, _)| s.as_ref()).collect(),
             outputs: &parts.outputs,
             extras: &parts.extras,
             footprint,
@@ -339,25 +344,60 @@ impl Engine {
 
         Ok(pipelines
             .into_iter()
-            .map(|parts| {
+            .filter_map(|parts| {
                 let name = parts.name.clone();
                 info!(pipeline = %name, "Spawning pipeline");
+                let mut workers = parts.workers.into_iter();
+                let (source, processor) = workers.next()?;
                 let mut runner = PipelineRunner::new(
                     parts.name,
-                    parts.source,
+                    source,
                     parts.outputs,
-                    parts.processor,
+                    processor,
                     cancel.child_token(),
                 )
                 .also_feeding(parts.extras)
                 .reporting(health.reporter(&name))
                 .within_budget(fits);
+                for (source, processor) in workers {
+                    runner = runner.with_worker(source, processor);
+                }
                 if let Some(state) = parts.state {
                     runner = runner.keeping(Box::new(state));
                 }
-                (name, tokio::spawn(async move { runner.run().await }))
+                Some((name, tokio::spawn(async move { runner.run().await })))
             })
             .collect())
+    }
+
+    /// Makes the source of each worker.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - the pipeline.
+    /// * `connections` - the named connections of the file.
+    fn sources(
+        &self,
+        config: &PipelineConfig,
+        connections: &Mapping,
+    ) -> Result<Vec<Box<dyn Source>>, Error> {
+        if config.workers.get() > MOST_WORKERS {
+            return Err(Error::Config(format!(
+                "workers: {} are more than the {MOST_WORKERS} a pipeline can have",
+                config.workers
+            )));
+        }
+        let source = || {
+            self.component(connections, &config.source.settings, |own| {
+                let mut source = self.registry.create_source(&config.source.kind, own)?;
+                if config.workers.get() > 1 {
+                    source.share(config.workers)?;
+                }
+                Ok(source)
+            })
+            .map_err(|e| within("source", e))
+        };
+        (0..config.workers.get()).map(|_| source()).collect()
     }
 
     /// Builds the source, output and checks of one configured pipeline, without starting it.
@@ -367,12 +407,16 @@ impl Engine {
     /// * `config` - one pipeline of the pipeline file.
     /// * `connections` - the connections of that file.
     fn assemble(&self, config: &PipelineConfig, connections: &Mapping) -> Result<Parts, Error> {
-        let source = self
-            .component(connections, &config.source.settings, |own| {
-                self.registry.create_source(&config.source.kind, own)
-            })
-            .map_err(|e| within("source", e))?;
-        let mut writes = named("source", source.writes());
+        let sources = self.sources(config, connections)?;
+        let mut writes = Vec::new();
+        for (at, source) in sources.iter().enumerate() {
+            let place = match at {
+                0 => "source".to_string(),
+                _ => format!("source (worker {})", at + 1),
+            };
+            writes.extend(named(&place, source.writes()));
+        }
+        let reads_from = sources.first().and_then(|source| source.reads_from());
         let mut outputs = Vec::new();
         let mut extras = Vec::new();
         for (at, sink) in config.sinks.iter().enumerate() {
@@ -385,7 +429,7 @@ impl Engine {
             // Without what they name, which may be what a variable held.
             if sink.kind == config.source.kind
                 && let Some(target) = output.writes_to()
-                && source.reads_from() == Some(target)
+                && reads_from.as_ref() == Some(&target)
             {
                 return Err(Error::Config(format!(
                     "{place}: writes to what the pipeline reads, so it would check its own results"
@@ -425,8 +469,6 @@ impl Engine {
             });
         }
 
-        let (targets, records) = self.targets(config)?;
-
         let duration = |key: &str, text: &Option<String>| {
             text.as_deref()
                 .map(parse_duration)
@@ -439,8 +481,13 @@ impl Engine {
             duration: duration("window_duration", &processing.window_duration)?,
             idle: duration("idle_timeout", &processing.idle_timeout)?,
         };
-        let processor =
-            Processor::with_records(&config.name, source.stream(), limits, targets, records)?;
+        let mut workers = Vec::new();
+        for source in sources {
+            let (targets, records) = self.targets(config)?;
+            let processor =
+                Processor::with_records(&config.name, source.stream(), limits, targets, records)?;
+            workers.push((source, processor));
+        }
         let state = state_store(config)?;
         // A `state_file` that no check needs is never written.
         if let (Some(_), Some(path)) = (&state, &config.state_file) {
@@ -449,10 +496,9 @@ impl Engine {
         }
         Ok(Parts {
             name: config.name.clone(),
-            source,
+            workers,
             outputs,
             extras,
-            processor,
             state,
             writes,
         })

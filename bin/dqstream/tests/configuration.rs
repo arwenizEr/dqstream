@@ -181,3 +181,32 @@ fn says_what_is_wrong_with_a_record() {
         "{message}"
     );
 }
+
+#[test]
+fn says_what_does_not_go_with_several_workers() {
+    let several = "name: orders\n    workers: 2";
+    let message = refusal("name: orders", several);
+    assert!(
+        message.contains("Pipeline 'orders': source: several workers cannot share"),
+        "{message}"
+    );
+    let file: PipelinesFile =
+        oneyaml::from_str(&valid().replace("name: orders", several)).expect("YAML");
+    let checked = Engine::builder()
+        .provider(&StandardProvider)
+        .build()
+        .expect("an engine")
+        .check(&file)
+        .expect_err("a refusal");
+    assert_eq!(checked.to_string(), message, "check says the same as run");
+
+    let message = refusal("name: orders", "name: orders\n    workers: 257");
+    assert!(
+        message.contains("workers: 257 are more than the 256"),
+        "{message}"
+    );
+
+    let none = valid().replace("name: orders", "name: orders\n    workers: 0");
+    let error = oneyaml::from_str::<PipelinesFile>(&none).expect_err("a refusal");
+    assert!(error.to_string().contains("nonzero"), "{error}");
+}

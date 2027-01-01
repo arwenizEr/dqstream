@@ -5,19 +5,27 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, PoisonError},
+    sync::{
+        Arc, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use dqstream_processor::{ClosedWindow, Processor};
 use dqstream_sdk::{CheckResult, Error, Output, RecordHandler, Source};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
     extras::{Extra, Extras},
     health::{Health, Reporter},
-    state::{Snapshot, StateStore},
+    publisher::{Batch, Publisher, Revoked},
+    state::{Snapshot, State, StateStore},
 };
 
 /// Most records taken from the source before results are published.
@@ -34,7 +42,8 @@ const COMMIT_EVERY: Duration = Duration::from_millis(500);
 const FAILED_COMMITS: u32 = 3;
 
 /// Waits between attempts to read or publish: doubling from the first to the second.
-const RETRY: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(30));
+pub(crate) const RETRY: (Duration, Duration) =
+    (Duration::from_millis(500), Duration::from_secs(30));
 
 /// How long a source has to be quiet after an error before it counts as recovered. A broker
 /// that cannot be reached reports errors more often than this.
@@ -43,34 +52,97 @@ const RECOVERED_AFTER: Duration = Duration::from_secs(60);
 /// How long publishing may take before the source is told to stand by.
 const STAND_BY_AFTER: Duration = Duration::from_secs(1);
 
-/// Runs one pipeline: reads, checks, publishes and commits.
+/// Runs one pipeline: its workers, which read, check and commit, and the publisher that stores the
+/// results of all of them.
 pub struct PipelineRunner {
     /// Name of the pipeline.
     name: String,
-    /// Where the records come from.
-    source: Box<dyn Source>,
+    /// For each worker, where its records come from and its windows and checks.
+    workers: Vec<(Box<dyn Source>, Processor)>,
     /// The sinks that have to store the results, by the name logs call them. At least one.
     outputs: Vec<(String, Box<dyn Output>)>,
     /// Optional sinks and notifiers, started with the pipeline.
     extras: Vec<Extra>,
-    /// Windows and checks of the pipeline.
-    processor: Processor,
-    /// Cancelled to stop the pipeline.
+    /// Cancelled to stop the pipeline, from outside or because a part of it failed.
     cancel_token: CancellationToken,
-    /// Says what the pipeline is doing.
+    /// Says what the pipeline is doing; each part of it gets one of its own.
     reporter: Reporter,
     /// Keeps what has to survive a restart, if anything has to.
     state: Option<Box<dyn StateStore>>,
-    /// The optional sinks and notifiers while the pipeline runs.
-    fed: Option<Extras>,
+    /// Most lanes the estimate of the memory budget holds for.
+    lanes_in_budget: Option<usize>,
+}
+
+/// How many lanes the workers of a pipeline read, held against the memory budget.
+#[derive(Debug)]
+struct Lanes {
+    /// Of all workers. A worker that lost a lane says so at the end of its poll, so while lanes
+    /// move some can be counted twice.
+    read: AtomicUsize,
+    /// Most the estimate holds for, if there is a budget.
+    fits: Option<usize>,
+    /// More were read, and that was logged.
+    warned: AtomicBool,
+}
+
+impl Lanes {
+    /// Counts what one worker reads now. Returns how many all of them read and how many fit, the
+    /// first time that those are too many.
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - what the worker read when it was last counted.
+    /// * `now` - what it reads now.
+    fn changed(&self, before: usize, now: usize) -> Option<(usize, usize)> {
+        let fits = self.fits?;
+        if before == now {
+            return None;
+        }
+        // In one step, so that no other worker sees the lanes of this one twice. It wraps, as an
+        // atomic addition does, if there are fewer now.
+        let change = now.wrapping_sub(before);
+        let read = self.read.fetch_add(change, Ordering::Relaxed);
+        let read = read.wrapping_add(change);
+        (read > fits && !self.warned.swap(true, Ordering::Relaxed)).then_some((read, fits))
+    }
+}
+
+/// Reads a share of the lanes, checks the records, hands the results over and commits.
+struct Worker {
+    /// Name of the pipeline.
+    name: String,
+    /// Where the records come from.
+    source: Box<dyn Source>,
+    /// Windows and checks of the lanes it reads.
+    processor: Processor,
+    /// Cancelled when the pipeline stops.
+    cancel_token: CancellationToken,
+    /// Says what this worker is doing.
+    reporter: Reporter,
+    /// Takes the results.
+    publisher: mpsc::Sender<Batch>,
+    /// Keeps what has to survive a restart, if anything has to. Shared by the workers.
+    state: Option<Arc<State>>,
     /// Positions whose results are published and that wait to be committed, by lane.
     pending: BTreeMap<u32, u128>,
     /// When positions were last committed, or a commit was last tried; `None` until then.
-    committed_at: Option<Instant>,
+    committed_at: Option<tokio::time::Instant>,
     /// Commits that failed since the last one that worked.
     failed_commits: u32,
-    /// Most lanes the estimate of the memory budget holds for, until more were read.
-    lanes_in_budget: Option<usize>,
+    /// Shared by the workers.
+    lanes: Arc<Lanes>,
+    /// How many of those are of this worker.
+    own_lanes: usize,
+}
+
+/// A worker that has ended.
+struct Ended {
+    /// Kept until all have ended: without it, the lanes would move to a worker that is stopping.
+    _source: Box<dyn Source>,
+    /// Records of windows that were not completed.
+    open: u64,
+    /// Why it ended.
+    outcome: Result<(), Error>,
 }
 
 impl std::fmt::Debug for PipelineRunner {
@@ -92,7 +164,7 @@ impl PipelineRunner {
     ///   one of them fails nothing is read, and nothing is committed until all have stored the
     ///   results.
     /// * `processor` - the windows and checks of this pipeline.
-    /// * `cancel_token` - cancel it to stop the pipeline.
+    /// * `cancel_token` - cancel it to stop the pipeline. The pipeline never cancels it itself.
     #[must_use]
     pub fn new(
         name: String,
@@ -104,19 +176,28 @@ impl PipelineRunner {
         let reporter = Health::default().reporter(&name);
         Self {
             name,
-            source,
+            workers: vec![(source, processor)],
             outputs,
             extras: Vec::new(),
-            processor,
             cancel_token,
             reporter,
             state: None,
-            fed: None,
-            pending: BTreeMap::new(),
-            committed_at: None,
-            failed_commits: 0,
             lanes_in_budget: None,
         }
+    }
+
+    /// Adds a worker, which reads the stream along with the others.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` - built like that of the first worker, and all of them told to share.
+    /// * `processor` - the same windows and checks.
+    pub(crate) fn with_worker(mut self, source: Box<dyn Source>, mut processor: Processor) -> Self {
+        if let Some((_, first)) = self.workers.first() {
+            processor.count_with(first);
+        }
+        self.workers.push((source, processor));
+        self
     }
 
     /// Reports what the pipeline is doing to `reporter`; without this, nobody is told.
@@ -165,42 +246,76 @@ impl PipelineRunner {
         self
     }
 
-    /// Runs until cancelled.
+    /// Runs until cancelled. If a part of the pipeline fails for good, all of it stops.
     ///
     /// # Errors
     ///
     /// Returns the error that stopped the pipeline. Nothing is committed past the last window
     /// whose results were published.
     pub async fn run(&mut self) -> Result<(), Error> {
-        info!(pipeline = %self.name, "Pipeline started");
-        self.fed = Some(Extras::start(&self.name, std::mem::take(&mut self.extras)));
-        let outcome = match self.restore().await {
-            Ok(()) => self.consume().await,
-            Err(e) => Err(e),
-        };
-        if let Some(extras) = self.fed.take() {
-            extras.finish().await;
+        info!(pipeline = %self.name, workers = self.workers.len(), "Pipeline started");
+        if let Err(e) = self.restore().await {
+            error!(pipeline = %self.name, error = %e, "Pipeline stopping");
+            info!(pipeline = %self.name, "Pipeline stopped");
+            return Err(e);
         }
-        if let Err(e) = &outcome {
+        let (workers, publisher, batches) = self.start();
+        let mut running = JoinSet::new();
+        for worker in workers {
+            running.spawn(worker.run());
+        }
+        let cancel_token = &self.cancel_token;
+        let working = async {
+            let mut ended = Vec::new();
+            while let Some(worker) = running.join_next().await {
+                if !matches!(
+                    &worker,
+                    Ok(Ended {
+                        outcome: Ok(()),
+                        ..
+                    })
+                ) {
+                    cancel_token.cancel();
+                }
+                ended.push(worker);
+            }
+            ended
+        };
+        // The publisher ends once the workers have.
+        let (outcome, ended) = tokio::join!(publisher.run(batches), working);
+
+        let mut open = 0;
+        // First what the sinks said: the workers only know that nothing was stored.
+        let mut failures: Vec<Error> = outcome.err().into_iter().collect();
+        for worker in ended {
+            match worker {
+                Ok(worker) => {
+                    open += worker.open;
+                    failures.extend(worker.outcome.err());
+                }
+                Err(e) => failures.push(Error::Permanent(format!("a worker failed: {e}"))),
+            }
+        }
+        for e in &failures {
             error!(pipeline = %self.name, error = %e, "Pipeline stopping");
         }
-        let open = self.processor.open_records();
         if open > 0 {
             info!(pipeline = %self.name, records = open, "Unfinished windows will be read again");
         }
         info!(pipeline = %self.name, "Pipeline stopped");
-        outcome
+        failures.into_iter().next().map_or(Ok(()), Err)
     }
 
-    /// Takes over the state an earlier run saved.
+    /// Takes over the state an earlier run saved, for all workers.
     async fn restore(&mut self) -> Result<(), Error> {
-        let Some(state) = &mut self.state else {
+        let (Some(state), Some((source, processor))) = (&mut self.state, self.workers.first_mut())
+        else {
             return Ok(());
         };
         let Some(saved) = state.load().await? else {
             return Ok(());
         };
-        if saved.pipeline != self.name || saved.stream != self.source.stream() {
+        if saved.pipeline != self.name || saved.stream != source.stream() {
             return Err(Error::Permanent(format!(
                 "{} was saved by pipeline '{}' reading '{}'; move it away to count from zero",
                 state.location(),
@@ -208,8 +323,73 @@ impl PipelineRunner {
                 saved.stream
             )));
         }
-        self.processor.restore_alert_counters(saved.alerts);
+        processor.restore_alert_counters(saved.alerts);
         Ok(())
+    }
+
+    /// Makes the workers and the publisher they send their results to.
+    fn start(&mut self) -> (Vec<Worker>, Publisher, mpsc::Receiver<Batch>) {
+        // One of its own, so that a failure stops this pipeline and no other.
+        self.cancel_token = self.cancel_token.child_token();
+        // Each worker waits for the reply to its batch, so nobody waits for room.
+        let (sender, batches) = mpsc::channel(self.workers.len().max(1));
+        let lanes = Arc::new(Lanes {
+            read: AtomicUsize::new(0),
+            fits: self.lanes_in_budget,
+            warned: AtomicBool::new(false),
+        });
+        let state = self.state.take().map(|store| Arc::new(State::new(store)));
+        let workers = std::mem::take(&mut self.workers)
+            .into_iter()
+            .map(|(source, processor)| Worker {
+                name: self.name.clone(),
+                source,
+                processor,
+                cancel_token: self.cancel_token.clone(),
+                reporter: self.reporter.part(),
+                publisher: sender.clone(),
+                state: state.clone(),
+                pending: BTreeMap::new(),
+                committed_at: None,
+                failed_commits: 0,
+                lanes: Arc::clone(&lanes),
+                own_lanes: 0,
+            })
+            .collect();
+        let publisher = Publisher {
+            pipeline: self.name.clone(),
+            outputs: std::mem::take(&mut self.outputs),
+            extras: Extras::start(&self.name, std::mem::take(&mut self.extras)),
+            cancel_token: self.cancel_token.clone(),
+            reporter: self.reporter.part(),
+        };
+        (workers, publisher, batches)
+    }
+}
+
+impl Worker {
+    /// Works until cancelled or failed.
+    async fn run(mut self) -> Ended {
+        let outcome = self.consume().await;
+        Ended {
+            open: self.processor.open_records(),
+            _source: self.source,
+            outcome,
+        }
+    }
+
+    /// Counts the lanes this worker reads now, and warns, once for the pipeline, if all workers
+    /// together read more than the memory budget holds.
+    fn count_lanes(&mut self) {
+        let before = std::mem::replace(&mut self.own_lanes, self.processor.lanes());
+        if let Some((lanes, fits)) = self.lanes.changed(before, self.own_lanes) {
+            warn!(
+                pipeline = %self.name,
+                lanes,
+                fits,
+                "Reading more partitions than the memory budget holds by estimate"
+            );
+        }
     }
 
     /// Reads and delivers until cancelled or failed, waiting longer after each source error in a row.
@@ -227,17 +407,7 @@ impl PipelineRunner {
             if let Some(failure) = self.processor.take_failure() {
                 return Err(failure);
             }
-            if let Some(fits) = self.lanes_in_budget
-                && self.processor.lanes() > fits
-            {
-                self.lanes_in_budget = None;
-                warn!(
-                    pipeline = %self.name,
-                    lanes = self.processor.lanes(),
-                    fits,
-                    "Reading more partitions than the memory budget holds by estimate"
-                );
-            }
+            self.count_lanes();
             let failed = match polled {
                 Ok(count) => {
                     if count == 0 {
@@ -348,6 +518,9 @@ impl PipelineRunner {
 
     /// Saves the state, if any is kept. A save can be tried for a long time, so the source is
     /// told to stand by meanwhile, as while publishing. Returns `false` if cancelled first.
+    ///
+    /// The state has the counts of all workers. One that waited while another saved does not save
+    /// again if its own counts were in there.
     async fn save_state(&mut self) -> Result<bool, Error> {
         let Self {
             name,
@@ -361,14 +534,30 @@ impl PipelineRunner {
         let Some(state) = state else {
             return Ok(true);
         };
-        let snapshot = Snapshot::new(name.clone(), source.stream(), processor.alert_counters());
+        let stream = source.stream().to_string();
         let mut revoked = Vec::new();
         let mut note = |lanes: &[u32]| revoked.extend_from_slice(lanes);
         let stand_by = async {
             tokio::time::sleep(STAND_BY_AFTER).await;
             source.stand_by(&mut note).await
         };
-        let saving = save(name, state.as_mut(), cancel_token, reporter, &snapshot);
+        let counted = &mut *processor;
+        let saving = async move {
+            let Some(mut turn) = state.turn().await else {
+                return Ok(true);
+            };
+            if state.gave_up() {
+                return Ok(false);
+            }
+            let snapshot = Snapshot::new(name.clone(), stream, counted.alert_counters());
+            let saved = save(name, turn.store(), cancel_token, reporter, &snapshot).await?;
+            if saved {
+                turn.done();
+            } else {
+                state.give_up();
+            }
+            Ok(saved)
+        };
         let saved = tokio::select! {
             biased;
             saved = saving => saved,
@@ -378,7 +567,7 @@ impl PipelineRunner {
         saved
     }
 
-    /// The rest of [`PipelineRunner::commit`], once there is something to commit and it is due.
+    /// The rest of [`Worker::commit`], once there is something to commit and it is due.
     async fn save_and_commit(&mut self) -> Result<(), Error> {
         if !self.save_state().await? {
             return Ok(());
@@ -392,7 +581,7 @@ impl PipelineRunner {
         match self.source.commit(&positions).await {
             Ok(()) => {
                 self.pending.clear();
-                self.committed_at = Some(Instant::now());
+                self.committed_at = Some(tokio::time::Instant::now());
                 self.failed_commits = 0;
                 self.reporter.committing(false);
                 for (lane, position) in positions {
@@ -402,7 +591,7 @@ impl PipelineRunner {
             // The next commit covers these; at worst the windows are read again.
             Err(Error::Transient(e)) => {
                 // Spaced like the commits that work, so that the count is of attempts over time.
-                self.committed_at = Some(Instant::now());
+                self.committed_at = Some(tokio::time::Instant::now());
                 self.failed_commits = self.failed_commits.saturating_add(1);
                 warn!(
                     pipeline = %self.name,
@@ -419,7 +608,7 @@ impl PipelineRunner {
         Ok(())
     }
 
-    /// Tries until the results are stored. Returns `false` if cancelled first.
+    /// Has the results stored, however long that takes. Returns `false` if cancelled first.
     ///
     /// Nothing is read meanwhile, so memory stays as it is; a source that is kept waiting is
     /// told to stand by. A lane that is taken away meanwhile loses its windows: once the source
@@ -435,15 +624,15 @@ impl PipelineRunner {
         positions: &mut BTreeMap<u32, u128>,
     ) -> Result<bool, Error> {
         let started = Instant::now();
-        // Written while standing by, and read before each attempt to publish.
-        let revoked = Mutex::new(Vec::new());
+        let revoked = Revoked::default();
+        let (reply, stored) = oneshot::channel();
+        let batch = Batch {
+            results,
+            revoked: Arc::clone(&revoked),
+            reply,
+        };
         let Self {
-            name,
-            source,
-            outputs,
-            cancel_token,
-            reporter,
-            ..
+            source, publisher, ..
         } = self;
         let mut note = |lanes: &[u32]| {
             revoked
@@ -455,8 +644,12 @@ impl PipelineRunner {
             tokio::time::sleep(STAND_BY_AFTER).await;
             source.stand_by(&mut note).await
         };
-        let storing =
-            async { store(name, outputs, cancel_token, reporter, results, &revoked).await };
+        let storing = async {
+            // Without a reply it is not known what was stored, so nothing may be committed.
+            let failed = || Error::Permanent("the results could not be published".into());
+            publisher.send(batch).await.map_err(|_| failed())?;
+            stored.await.map_err(|_| failed())
+        };
         let stored = tokio::select! {
             biased;
             stored = storing => stored,
@@ -465,74 +658,10 @@ impl PipelineRunner {
         if started.elapsed() >= STAND_BY_AFTER {
             self.processor.restart_idle_clocks();
         }
-        let revoked = revoked.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let revoked = std::mem::take(&mut *revoked.lock().unwrap_or_else(PoisonError::into_inner));
         self.processor.revoked(&revoked);
         positions.retain(|lane, _| !revoked.contains(lane));
-        let Some(mut stored) = stored? else {
-            return Ok(false);
-        };
-        // A lane may have been taken away during the last attempt.
-        stored.retain(|result| !revoked.contains(&result.window.lane));
-        if let Some(extras) = &mut self.fed {
-            extras.offer(stored);
-        }
-        Ok(true)
-    }
-}
-
-/// Publishes the results to every output, trying again after passing errors, and only those that
-/// have not stored them yet. Returns the results that were stored, or `None` if cancelled first.
-///
-/// # Arguments
-///
-/// * `pipeline` - name of the pipeline, for logs.
-/// * `outputs` - where results go, with the names they are logged by.
-/// * `cancel_token` - cancel it to give up.
-/// * `reporter` - told when publishing fails and when it works again.
-/// * `results` - published together.
-/// * `revoked` - lanes taken away so far; their results are dropped before each attempt, and
-///   with nothing left to publish it is done.
-async fn store(
-    pipeline: &str,
-    outputs: &mut [(String, Box<dyn Output>)],
-    cancel_token: &CancellationToken,
-    reporter: &mut Reporter,
-    mut results: Vec<CheckResult>,
-    revoked: &Mutex<Vec<u32>>,
-) -> Result<Option<Vec<CheckResult>>, Error> {
-    let mut wait = RETRY.0;
-    let mut stored = vec![false; outputs.len()];
-    loop {
-        {
-            let revoked = revoked.lock().unwrap_or_else(PoisonError::into_inner);
-            results.retain(|result| !revoked.contains(&result.window.lane));
-        }
-        if results.is_empty() {
-            // Nothing is being tried again any more.
-            reporter.publishing(false);
-            return Ok(Some(results));
-        }
-        for ((name, output), stored) in outputs.iter_mut().zip(&mut stored) {
-            if *stored {
-                continue;
-            }
-            match output.publish(&results).await {
-                Ok(()) => *stored = true,
-                Err(Error::Transient(e)) => {
-                    warn!(pipeline, sink = %name, error = %e, "Publish failed, trying again");
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let failing = stored.iter().any(|stored| !stored);
-        reporter.publishing(failing);
-        if !failing {
-            return Ok(Some(results));
-        }
-        tokio::select! {
-            () = cancel_token.cancelled() => return Ok(None),
-            () = tokio::time::sleep(wait) => wait = (wait * 2).min(RETRY.1),
-        }
+        stored
     }
 }
 
@@ -575,6 +704,7 @@ async fn save(
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::BTreeMap,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
@@ -585,7 +715,7 @@ mod tests {
     };
     use tokio_util::sync::CancellationToken;
 
-    use super::{PipelineRunner, STAND_BY_AFTER};
+    use super::{PipelineRunner, STAND_BY_AFTER, Worker};
     use crate::{
         config::Publish,
         extras::{Extra, Receiver},
@@ -1053,14 +1183,15 @@ mod tests {
             CancellationToken::new(),
         )
         .reporting(health.reporter("p"));
-        runner.pending.insert(3, 9);
+        let mut worker = runner.start().0.remove(0);
+        worker.pending.insert(3, 9);
 
         for expected in [State::Running, State::Running, State::Retrying] {
-            runner.commit(true).await.expect("a transient error");
+            worker.commit(true).await.expect("a transient error");
             assert_eq!(health.state("p"), Some(expected));
         }
         working.store(true, std::sync::atomic::Ordering::Relaxed);
-        runner.commit(true).await.expect("committed");
+        worker.commit(true).await.expect("committed");
         assert_eq!(health.state("p"), Some(State::Running));
     }
 
@@ -1089,14 +1220,15 @@ mod tests {
             CancellationToken::new(),
         )
         .reporting(health.reporter("p"));
-        runner.pending.insert(3, 9);
+        let mut worker = runner.start().0.remove(0);
+        worker.pending.insert(3, 9);
         for _ in 0..3 {
-            runner.commit(true).await.expect("a transient error");
+            worker.commit(true).await.expect("a transient error");
         }
         assert_eq!(health.state("p"), Some(State::Retrying));
 
-        runner.processor.revoked(&[3]);
-        runner.commit(true).await.expect("nothing left to commit");
+        worker.processor.revoked(&[3]);
+        worker.commit(true).await.expect("nothing left to commit");
         assert_eq!(health.state("p"), Some(State::Running));
     }
 
@@ -1127,11 +1259,14 @@ mod tests {
             Processor::new("p", "s", limits, targets).expect("a valid configuration"),
             stop,
         );
-        runner.pending.insert(3, 9);
-        runner.processor.revoked(&[3]);
-        let _ = runner.processor.record(Record::new(3, 20, Some(b"{}")));
+        let (mut workers, publisher, batches) = runner.start();
+        tokio::spawn(publisher.run(batches));
+        let mut worker = workers.remove(0);
+        worker.pending.insert(3, 9);
+        worker.processor.revoked(&[3]);
+        let _ = worker.processor.record(Record::new(3, 20, Some(b"{}")));
 
-        runner.deliver().await.expect("delivered");
+        worker.deliver().await.expect("delivered");
 
         let calls = calls.lock().expect("no poisoned lock").clone();
         assert_eq!(calls, ["published", "commit 3 20"]);
@@ -1198,12 +1333,7 @@ mod tests {
 
     /// A runner whose state takes `slow` to save, with a window of lane 1 that is not complete
     /// and whose records have stopped, as of `quiet`, and results of lanes 3 and 4 to commit.
-    fn waiting_to_save(
-        slow: Duration,
-        lost: Vec<u32>,
-        calls: &Calls,
-        quiet: Instant,
-    ) -> PipelineRunner {
+    fn waiting_to_save(slow: Duration, lost: Vec<u32>, calls: &Calls, quiet: Instant) -> Worker {
         let targets = vec![TargetSpec {
             field: "a".into(),
             path: "$.a".into(),
@@ -1228,20 +1358,21 @@ mod tests {
             CancellationToken::new(),
         )
         .keeping(Box::new(Slow(slow)));
-        let _ = runner.processor.record(Record::new(1, 0, Some(b"{}")));
+        let mut worker = runner.start().0.remove(0);
+        let _ = worker.processor.record(Record::new(1, 0, Some(b"{}")));
         // The first look finds a new record, the second one starts the clock.
-        runner.processor.close_idle(quiet);
-        runner.processor.close_idle(quiet);
-        runner.pending.extend([(3, 9), (4, 9)]);
-        runner
+        worker.processor.close_idle(quiet);
+        worker.processor.close_idle(quiet);
+        worker.pending.extend([(3, 9), (4, 9)]);
+        worker
     }
 
     #[tokio::test(start_paused = true)]
     async fn stands_by_while_the_state_is_saved_and_drops_what_is_taken_away() {
         let calls = Calls::default();
-        let mut runner = waiting_to_save(Duration::from_secs(600), vec![3], &calls, Instant::now());
+        let mut worker = waiting_to_save(Duration::from_secs(600), vec![3], &calls, Instant::now());
 
-        runner.commit(true).await.expect("committed");
+        worker.commit(true).await.expect("committed");
 
         let calls = calls.lock().expect("no poisoned lock").clone();
         assert_eq!(calls, ["stand by", "commit 4 9"]);
@@ -1251,19 +1382,19 @@ mod tests {
     async fn does_not_count_the_time_of_a_save_as_quiet() {
         let quiet = Instant::now();
         // Real time: the idle clocks do not follow the paused one.
-        let mut runner = waiting_to_save(
+        let mut worker = waiting_to_save(
             STAND_BY_AFTER + Duration::from_millis(100),
             Vec::new(),
             &Calls::default(),
             quiet,
         );
 
-        runner.commit(true).await.expect("committed");
-        runner
+        worker.commit(true).await.expect("committed");
+        worker
             .processor
             .close_idle(quiet + Duration::from_secs(101));
 
-        assert_eq!(runner.processor.take_closed().len(), 0);
+        assert_eq!(worker.processor.take_closed().len(), 0);
     }
 
     #[tokio::test]
@@ -1884,5 +2015,306 @@ mod tests {
         let (outcome, polls, _) = read(vec![Error::Permanent("not allowed".into())]).await;
         assert!(matches!(outcome, Err(Error::Permanent(_))), "{outcome:?}");
         assert_eq!(polls, 1);
+    }
+
+    /// Pipelines with several workers.
+    mod several {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        use tokio::sync::watch;
+
+        use super::*;
+
+        /// What a source does once it has handed over its records.
+        #[derive(Clone, Copy)]
+        enum Then {
+            /// Has no more.
+            Wait,
+            /// Fails for good, once the sink has stored so many results.
+            FailAfter(usize),
+            /// Panics, once the sink has stored so many results.
+            PanicAfter(usize),
+            /// Cannot be read for now.
+            Retry,
+        }
+
+        /// Hands over two records of one lane.
+        struct Share {
+            lane: u32,
+            next: u128,
+            then: Then,
+            stored: watch::Receiver<usize>,
+            calls: Calls,
+        }
+
+        impl Source for Share {
+            fn stream(&self) -> &'static str {
+                "s"
+            }
+
+            fn poll<'a>(
+                &'a mut self,
+                _: usize,
+                handler: &'a mut dyn RecordHandler,
+            ) -> BoxFuture<'a, Result<usize, Error>> {
+                Box::pin(async move {
+                    if self.next < 2 {
+                        let _ = handler.record(Record::new(self.lane, self.next, Some(b"{}")));
+                        self.next += 1;
+                        return Ok(1);
+                    }
+                    let mut stored = self.stored.clone();
+                    match self.then {
+                        Then::Wait => std::future::pending().await,
+                        Then::FailAfter(count) => {
+                            let _ = stored.wait_for(|stored| *stored >= count).await;
+                            Err(Error::Permanent("no such stream".into()))
+                        }
+                        Then::PanicAfter(count) => {
+                            let _ = stored.wait_for(|stored| *stored >= count).await;
+                            panic!("on purpose");
+                        }
+                        Then::Retry => Err(Error::Transient("not now".into())),
+                    }
+                })
+            }
+
+            fn commit<'a>(
+                &'a mut self,
+                positions: &'a [(u32, u128)],
+            ) -> BoxFuture<'a, Result<(), Error>> {
+                for (lane, position) in positions {
+                    note(&self.calls, format!("commit {lane} {position}"));
+                }
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        /// Counts what it stores, or fails for good.
+        struct Counting {
+            broken: bool,
+            stored: watch::Sender<usize>,
+        }
+
+        impl Output for Counting {
+            fn publish<'a>(
+                &'a mut self,
+                results: &'a [CheckResult],
+            ) -> BoxFuture<'a, Result<(), Error>> {
+                Box::pin(async move {
+                    if self.broken {
+                        return Err(Error::Permanent("no such sink".into()));
+                    }
+                    self.stored.send_modify(|stored| *stored += results.len());
+                    Ok(())
+                })
+            }
+        }
+
+        /// A pipeline with a window for each record and a worker for each of `then`, what they
+        /// commit, and how many results are stored.
+        fn pipeline(
+            then: &[Then],
+            broken: bool,
+            stop: &CancellationToken,
+        ) -> (PipelineRunner, Calls, watch::Receiver<usize>) {
+            let calls = Calls::default();
+            let (sender, stored) = watch::channel(0);
+            let mut workers = (0..).zip(then).map(|(lane, then)| {
+                let limits = WindowLimits {
+                    records: Some(1),
+                    ..WindowLimits::default()
+                };
+                let mut check = failing::spec();
+                check.alert_after = std::num::NonZeroU32::new(3);
+                let targets = vec![TargetSpec {
+                    field: "a".into(),
+                    path: "$.a".into(),
+                    checks: vec![check],
+                }];
+                let source: Box<dyn Source> = Box::new(Share {
+                    lane,
+                    next: 0,
+                    then: *then,
+                    stored: stored.clone(),
+                    calls: Arc::clone(&calls),
+                });
+                let processor = Processor::new("p", "s", limits, targets);
+                (source, processor.expect("a valid configuration"))
+            });
+            let (source, processor) = workers.next().expect("a worker");
+            let sink = Counting {
+                broken,
+                stored: sender,
+            };
+            let runner =
+                PipelineRunner::new("p".into(), source, only(sink), processor, stop.clone());
+            let runner = workers.fold(runner, |runner, (source, processor)| {
+                runner.with_worker(source, processor)
+            });
+            (runner, calls, stored)
+        }
+
+        /// The last position committed of each lane.
+        fn committed(calls: &Calls) -> BTreeMap<String, String> {
+            let calls = calls.lock().expect("no poisoned lock");
+            calls
+                .iter()
+                .filter_map(|call| call.strip_prefix("commit ")?.split_once(' '))
+                .map(|(lane, position)| (lane.to_string(), position.to_string()))
+                .collect()
+        }
+
+        /// The same, as expected.
+        fn lanes(positions: &[(&str, &str)]) -> BTreeMap<String, String> {
+            positions
+                .iter()
+                .map(|(lane, position)| ((*lane).to_string(), (*position).to_string()))
+                .collect()
+        }
+
+        /// Waits for `run`, and fails instead of hanging.
+        async fn in_time<T>(run: impl Future<Output = T>) -> T {
+            tokio::time::timeout(Duration::from_secs(60), run)
+                .await
+                .expect("an end in time")
+        }
+
+        #[test]
+        fn lanes_of_all_workers_are_held_against_the_budget_once() {
+            let lanes = crate::pipeline::Lanes {
+                read: AtomicUsize::new(0),
+                fits: Some(4),
+                warned: AtomicBool::new(false),
+            };
+            assert_eq!(lanes.changed(0, 3), None);
+            assert_eq!(lanes.changed(0, 1), None);
+            // Two lanes move from the first worker to the second.
+            assert_eq!(lanes.changed(3, 1), None);
+            assert_eq!(lanes.changed(1, 3), None);
+            assert_eq!(lanes.changed(3, 3), None);
+            assert_eq!(lanes.changed(1, 2), Some((5, 4)));
+            assert_eq!(lanes.changed(2, 3), None, "said once");
+        }
+
+        #[tokio::test]
+        async fn each_worker_commits_what_the_shared_sink_has_stored() {
+            let stop = CancellationToken::new();
+            let (mut runner, calls, mut stored) = pipeline(&[Then::Wait; 3], false, &stop);
+            let stopping = async {
+                let _ = stored.wait_for(|stored| *stored == 6).await;
+                stop.cancel();
+            };
+            let both = async { tokio::join!(runner.run(), stopping) };
+            let (outcome, ()) = in_time(both).await;
+            outcome.expect("a clean end");
+            assert_eq!(*stored.borrow(), 6);
+            assert_eq!(
+                committed(&calls),
+                lanes(&[("0", "1"), ("1", "1"), ("2", "1")])
+            );
+        }
+
+        #[tokio::test]
+        async fn the_state_that_any_worker_saves_has_the_counts_of_all() {
+            let stop = CancellationToken::new();
+            let (runner, _, mut stored) = pipeline(&[Then::Wait; 3], false, &stop);
+            let state = Memory::default();
+            let mut runner = runner.keeping(Box::new(state.clone()));
+            let stopping = async {
+                let _ = stored.wait_for(|stored| *stored == 6).await;
+                stop.cancel();
+            };
+            let both = async { tokio::join!(runner.run(), stopping) };
+            let (outcome, ()) = in_time(both).await;
+            outcome.expect("a clean end");
+
+            let saved = state.saved.lock().expect("no poisoned lock").clone();
+            let counts: Vec<_> = saved
+                .expect("a saved state")
+                .alerts
+                .into_iter()
+                .map(|counter| (counter.lane, counter.windows.last().copied()))
+                .collect();
+            let twice = Some((1, 2));
+            assert_eq!(counts, [(0, twice), (1, twice), (2, twice)]);
+        }
+
+        /// Never saves anything, and stops the run at the first attempt.
+        struct Full(Arc<Mutex<u32>>, CancellationToken);
+
+        impl StateStore for Full {
+            fn location(&self) -> String {
+                "a full disk".into()
+            }
+
+            fn load(&mut self) -> BoxFuture<'_, Result<Option<Snapshot>, Error>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn save<'a>(&'a mut self, _: &'a Snapshot) -> BoxFuture<'a, Result<(), Error>> {
+                *self.0.lock().expect("no poisoned lock") += 1;
+                self.1.cancel();
+                Box::pin(async { Err(Error::Transient("no space".into())) })
+            }
+        }
+
+        #[tokio::test]
+        async fn stopping_waits_for_one_failed_save_and_commits_nothing() {
+            let stop = CancellationToken::new();
+            let (runner, calls, _) = pipeline(&[Then::Wait; 3], false, &stop);
+            let saves = Arc::default();
+            let mut runner = runner.keeping(Box::new(Full(Arc::clone(&saves), stop)));
+            in_time(runner.run()).await.expect("a clean end");
+            assert_eq!(*saves.lock().expect("no poisoned lock"), 1);
+            assert_eq!(committed(&calls), lanes(&[]));
+        }
+
+        #[tokio::test]
+        async fn a_worker_that_fails_or_panics_stops_the_others_which_commit_first() {
+            for (then, expected) in [
+                (Then::FailAfter(4), "no such stream"),
+                (Then::PanicAfter(4), "panicked"),
+            ] {
+                let stop = CancellationToken::new();
+                let (mut runner, calls, _) = pipeline(&[then, Then::Wait], false, &stop);
+                let outcome = in_time(runner.run()).await;
+                let error = outcome.expect_err("a failure").to_string();
+                assert!(error.contains(expected), "{error}");
+                // Its second window is published, but it does not get to commit it.
+                assert_eq!(committed(&calls), lanes(&[("0", "0"), ("1", "1")]));
+                assert!(!stop.is_cancelled(), "other pipelines go on");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_sink_that_fails_for_good_stops_every_worker_and_nothing_is_committed() {
+            let stop = CancellationToken::new();
+            let (mut runner, calls, _) = pipeline(&[Then::Wait; 3], true, &stop);
+            let outcome = in_time(runner.run()).await;
+            let error = outcome.expect_err("a failure").to_string();
+            assert!(error.contains("no such sink"), "{error}");
+            assert_eq!(committed(&calls), lanes(&[]));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pipeline_is_retrying_while_one_of_its_workers_is() {
+            let health = Health::default();
+            let stop = CancellationToken::new();
+            let (runner, _, mut stored) = pipeline(&[Then::Retry, Then::Wait], false, &stop);
+            let mut runner = runner.reporting(health.reporter("p"));
+            let watching = async {
+                let _ = stored.wait_for(|stored| *stored == 4).await;
+                while health.state("p") != Some(State::Retrying) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                stop.cancel();
+            };
+            let both = async { tokio::join!(runner.run(), watching) };
+            let (outcome, ()) = in_time(both).await;
+            outcome.expect("a clean end");
+            drop(runner);
+            assert_eq!(health.state("p"), Some(State::Stopped));
+        }
     }
 }
