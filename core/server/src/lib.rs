@@ -24,6 +24,7 @@ mod engine;
 pub mod extras;
 mod filter;
 pub mod health;
+mod metrics;
 pub mod pipeline;
 mod profile;
 pub mod state;

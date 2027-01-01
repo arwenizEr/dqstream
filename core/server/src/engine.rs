@@ -36,6 +36,7 @@ use crate::{
     extras::{Extra, Receiver},
     filter::Filtered,
     health::Health,
+    metrics::{Metrics, Shape},
     pipeline::{MAX_BATCH, PipelineRunner},
     profile,
     state::{self, FileStateStore},
@@ -173,6 +174,8 @@ struct Parts {
     state: Option<FileStateStore>,
     /// The files the parts write, each with the part that writes it.
     writes: Vec<(String, PathBuf)>,
+    /// The series the pipeline has on `/metrics`.
+    shape: Shape,
 }
 
 /// Refuses pipelines that cannot be shown to fit in the memory budget, and says how many lanes
@@ -182,9 +185,11 @@ struct Parts {
 ///
 /// * `budget_mib` - the memory budget, if one is set.
 /// * `pipelines` - the pipelines that are about to run.
+/// * `metered` - whether metrics are served, which the estimate then counts.
 fn within_budget(
     budget_mib: Option<NonZeroU64>,
     pipelines: &[Parts],
+    metered: bool,
 ) -> Result<Option<usize>, Error> {
     let Some(budget_mib) = budget_mib else {
         return Ok(None);
@@ -201,6 +206,7 @@ fn within_budget(
             outputs: &parts.outputs,
             extras: &parts.extras,
             footprint,
+            metrics: metered.then_some(&parts.shape),
         });
     }
     budget::check(budget_mib, &planned).map(Some)
@@ -297,7 +303,7 @@ impl Engine {
         cancel: &CancellationToken,
         health: &Health,
     ) -> Result<Vec<Running>, Error> {
-        self.start_within(file, cancel, health, None)
+        self.start_within(file, cancel, health, None, None)
     }
 
     /// Starts the pipelines, if their settings fit in the memory budget.
@@ -308,12 +314,15 @@ impl Engine {
     /// * `cancel` - cancel it to stop the pipelines.
     /// * `health` - where each pipeline reports how it is doing.
     /// * `budget_mib` - the memory budget, if one is set.
+    /// * `metrics` - where each pipeline counts its results; `None` if metrics are not served.
+    ///   A pipeline that ran before goes on with the counters it had.
     fn start_within(
         &self,
         file: &PipelinesFile,
         cancel: &CancellationToken,
         health: &Health,
         budget_mib: Option<NonZeroU64>,
+        metrics: Option<&Metrics>,
     ) -> Result<Vec<Running>, Error> {
         let mut pipelines = Vec::new();
         let mut written = Written::default();
@@ -335,13 +344,14 @@ impl Engine {
             }
         }
 
-        let fits = within_budget(budget_mib, &pipelines)?;
+        let fits = within_budget(budget_mib, &pipelines, metrics.is_some())?;
 
         Ok(pipelines
             .into_iter()
             .map(|parts| {
                 let name = parts.name.clone();
                 info!(pipeline = %name, "Spawning pipeline");
+                let metered = metrics.map(|metrics| metrics.meter(parts.shape));
                 let mut runner = PipelineRunner::new(
                     parts.name,
                     parts.source,
@@ -351,7 +361,8 @@ impl Engine {
                 )
                 .also_feeding(parts.extras)
                 .reporting(health.reporter(&name))
-                .within_budget(fits);
+                .within_budget(fits)
+                .measured(metered);
                 if let Some(state) = parts.state {
                     runner = runner.keeping(Box::new(state));
                 }
@@ -375,8 +386,17 @@ impl Engine {
         let mut writes = named("source", source.writes());
         let mut outputs = Vec::new();
         let mut extras = Vec::new();
+        // What `/metrics` calls each sink and which results it asked for: the required ones in
+        // the order of `outputs`, the others in that of `extras`.
+        let (mut required, mut optional) = (Vec::new(), Vec::new());
         for (at, sink) in config.sinks.iter().enumerate() {
             let place = format!("sinks[{at}] ({})", sink.kind);
+            let series = (format!("sinks[{at}]"), sink.publish);
+            if sink.required {
+                required.push(series);
+            } else {
+                optional.push(series);
+            }
             let output = self
                 .component(connections, &sink.settings, |own| {
                     self.registry.create_output(&sink.kind, own)
@@ -414,6 +434,8 @@ impl Engine {
         }
         for (at, notifier) in config.notifiers.iter().enumerate() {
             let place = format!("notifiers[{at}] ({})", notifier.kind);
+            // A notifier is offered only what alerts, and asked for all of that.
+            optional.push((format!("notifiers[{at}]"), Publish::All));
             let built = self
                 .component(connections, &notifier.settings, |own| {
                     self.registry.create_notifier(&notifier.kind, own)
@@ -426,6 +448,7 @@ impl Engine {
         }
 
         let (targets, records) = self.targets(config)?;
+        let shape = series(&config.name, &targets, &records, &required, &optional);
 
         let duration = |key: &str, text: &Option<String>| {
             text.as_deref()
@@ -455,6 +478,7 @@ impl Engine {
             processor,
             state,
             writes,
+            shape,
         })
     }
 
@@ -553,7 +577,11 @@ impl Engine {
         let file = bootstrap::load_pipelines(&config.pipelines_path)?;
 
         if arguments.command == Command::Check {
-            self.check_within(&file, config.memory_budget_mib)?;
+            self.check_within(
+                &file,
+                config.memory_budget_mib,
+                config.metrics_address.is_some(),
+            )?;
             println!(
                 "configuration is valid: {} pipeline(s)",
                 file.pipelines.len()
@@ -596,7 +624,7 @@ impl Engine {
     ///
     /// Returns the first pipeline that cannot be built.
     pub fn check(&self, file: &PipelinesFile) -> Result<(), Error> {
-        self.check_within(file, None)
+        self.check_within(file, None, false)
     }
 
     /// [`Engine::check`], with the memory budget.
@@ -605,10 +633,12 @@ impl Engine {
     ///
     /// * `file` - the pipeline definitions.
     /// * `budget_mib` - the memory budget, if one is set.
+    /// * `metered` - whether metrics are served, which the estimate then counts.
     fn check_within(
         &self,
         file: &PipelinesFile,
         budget_mib: Option<NonZeroU64>,
+        metered: bool,
     ) -> Result<(), Error> {
         let mut written = Written::default();
         let mut pipelines = Vec::new();
@@ -619,7 +649,7 @@ impl Engine {
             written.claim(&config.name, &parts.writes)?;
             pipelines.push(parts);
         }
-        within_budget(budget_mib, &pipelines).map(|_| ())
+        within_budget(budget_mib, &pipelines, metered).map(|_| ())
     }
 
     /// Runs the pipelines until Ctrl+C or `SIGTERM`.
@@ -646,9 +676,30 @@ impl Engine {
             tokio::spawn(health.clone().serve(listener));
         }
 
+        let metrics = match config.metrics_address {
+            Some(address) => {
+                let listener = TcpListener::bind(address)
+                    .await
+                    .map_err(|e| Error::Config(format!("metrics_address {address}: {e}")))?;
+                // With port 0 the system picks one.
+                let bound = listener.local_addr().unwrap_or(address);
+                info!(address = %bound, "Serving metrics");
+                let metrics = Metrics::new(health.clone());
+                tokio::spawn(metrics.clone().serve(listener));
+                Some(metrics)
+            }
+            None => None,
+        };
+
         // Cancelling this token stops every pipeline.
         let cancel = CancellationToken::new();
-        let running = self.start_within(file, &cancel, &health, config.memory_budget_mib)?;
+        let running = self.start_within(
+            file,
+            &cancel,
+            &health,
+            config.memory_budget_mib,
+            metrics.as_ref(),
+        )?;
 
         info!(pipelines = running.len(), "Pipelines started");
 
@@ -660,7 +711,8 @@ impl Engine {
                 pipelines: vec![config.clone()],
                 ..file.clone()
             };
-            self.start_observed(&alone, &cancel, &health)
+            // With the same series, so that its counters go on.
+            self.start_within(&alone, &cancel, &health, None, metrics.as_ref())
                 .inspect_err(|e| error!(pipeline = %name, error = %e, "Cannot start again"))
                 .ok()?
                 .pop()
@@ -740,6 +792,45 @@ async fn supervise(
         }
     }
     Err(Error::Permanent("no pipeline is left running".into()))
+}
+
+/// The series a pipeline has on `/metrics`.
+///
+/// # Arguments
+///
+/// * `pipeline` - its name.
+/// * `targets` - its fields with their checks.
+/// * `records` - its records with their checks.
+/// * `required` - the sinks it waits for, in the order it tries them: what `/metrics` calls
+///   each, and which results it asked for.
+/// * `optional` - the same for its other sinks and its notifiers, in the order they are started.
+fn series(
+    pipeline: &str,
+    targets: &[TargetSpec],
+    records: &[RecordSpec],
+    required: &[(String, Publish)],
+    optional: &[(String, Publish)],
+) -> Shape {
+    // In the order the processor gives the results of a window: the checks of fields, then
+    // those of records, whatever the order of the pipeline file.
+    let mut shape = Shape::new(pipeline);
+    for target in targets {
+        for check in &target.checks {
+            shape.check(&target.field, &check.name);
+        }
+    }
+    for record in records {
+        for check in &record.checks {
+            shape.check(&record.name, &check.name);
+        }
+    }
+    for (place, publish) in required {
+        shape.sink(place, *publish, true);
+    }
+    for (place, publish) in optional {
+        shape.sink(place, *publish, false);
+    }
+    shape
 }
 
 /// Where a pipeline keeps its state: nowhere, unless a check needs to remember something.
