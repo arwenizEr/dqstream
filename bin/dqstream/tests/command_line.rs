@@ -361,6 +361,10 @@ pipelines:
     let body = scrape(&address).unwrap_or_default();
     let required = r#"dqstream_sink_dropped_results_total{pipeline="cli",sink="sinks[1]"}"#;
     assert!(!body.contains(required), "{body}");
+    assert!(
+        body.contains(r#"dqstream_pipeline_restarts_total{pipeline="cli"} 0"#),
+        "{body}"
+    );
 }
 
 #[test]

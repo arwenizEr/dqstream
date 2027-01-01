@@ -63,7 +63,7 @@ How and when to add an entry is in the [project standards](standards.md#comparis
 - **Metrics:** new dependencies, what is formatted while a pipeline runs, control over memory.
 - **Benchmark:** none; `promtool check metrics` of Prometheus 3.5.0 accepts what the engine
   writes for a pipeline with escaped label values.
-- **Result:** the format is lines of a name, labels and a number, and 14 names are served. Written
+- **Result:** the format is lines of a name, labels and a number, and 15 names are served. Written
   by the engine, the labels that come from the configuration are formatted once at start, a
   pipeline only adds to numbers, and every copy of the text is counted in the memory budget. A library would add
   dependencies and its own registry, whose memory the budget could not count.

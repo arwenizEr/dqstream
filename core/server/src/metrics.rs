@@ -50,7 +50,7 @@ const REFRESH: Duration = Duration::from_secs(1);
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 /// The series of one name: the name, its type and what it says, in the order they are written.
-const FAMILIES: [(&str, &str, &str); 14] = [
+const FAMILIES: [(&str, &str, &str); 15] = [
     (
         "dqstream_build_info",
         "gauge",
@@ -120,6 +120,11 @@ const FAMILIES: [(&str, &str, &str); 14] = [
         "dqstream_sink_dropped_results_total",
         "counter",
         "Results an optional sink or a notifier asked for and did not get.",
+    ),
+    (
+        "dqstream_pipeline_restarts_total",
+        "counter",
+        "Times a pipeline that had stopped was started again.",
     ),
 ];
 
@@ -254,8 +259,8 @@ impl Shape {
             .sum();
         // The version of the program.
         text = text.saturating_add(LINE + 32);
-        // Three counters and three states for the pipeline, and a time for each lane.
-        text = text.saturating_add(line(&self.labels).saturating_mul(6 + lanes));
+        // Four counters and three states for the pipeline, and a time for each lane.
+        text = text.saturating_add(line(&self.labels).saturating_mul(7 + lanes));
         for check in &self.checks {
             // Three statuses, the violations and the threshold; for each lane whether it
             // failed, what it measured and whether it alerts.
@@ -347,6 +352,8 @@ struct Numbers {
     records: u64,
     /// Records of those windows that could not be read.
     malformed: u64,
+    /// Times the pipeline was started again after it had stopped.
+    restarts: u64,
     /// One for each check, in their order.
     checks: Vec<CheckCounts>,
     /// The lanes the pipeline holds and has stored a window of.
@@ -424,6 +431,7 @@ impl Meter {
             lanes,
             last,
             free,
+            restarts: _,
         } = &mut *numbers;
         // The window the last result was of, the place of the next check in it, and where the
         // last values of its lane are, so that the lane is looked up once for a window.
@@ -657,7 +665,14 @@ impl Metrics {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let meter = match pipelines.get(&shape.name) {
-            Some(meter) if meter.shape == shape => Arc::clone(meter),
+            Some(meter) if meter.shape == shape => {
+                meter
+                    .numbers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .restarts += 1;
+                Arc::clone(meter)
+            }
             _ => {
                 let meter = Arc::new(Meter::new(shape));
                 pipelines.insert(meter.shape.name.clone(), Arc::clone(&meter));
@@ -992,6 +1007,9 @@ fn write_family(
                 let _ = writeln!(text, "{name}{{{}}} {count}", sink.labels);
             }
         }
+        14 => {
+            let _ = writeln!(text, "{name}{{{pipeline}}} {}", numbers.restarts);
+        }
         // The version and the states are not those of one pipeline's series.
         _ => {}
     }
@@ -1209,7 +1227,14 @@ mod tests {
         assert!(!stopped.contains("lane="), "{stopped}");
         assert!(!stopped.contains("dqstream_check_threshold{"), "{stopped}");
 
+        assert!(stopped.contains(r#"dqstream_pipeline_restarts_total{pipeline="orders"} 0"#));
+
         let again = metrics.meter(shape());
+        assert!(
+            metrics
+                .render(0)
+                .contains(r#"dqstream_pipeline_restarts_total{pipeline="orders"} 1"#)
+        );
         again
             .meter()
             .add(&[result("amount", "null_ratio", 0, 10, "passed")]);
@@ -1502,7 +1527,7 @@ mod tests {
         assert!(!text.contains(required), "{text}");
     }
 
-    /// The series of a pipeline with 20 checks and 2 sinks that reads 100 lanes: 6,209.
+    /// The series of a pipeline with 20 checks and 2 sinks that reads 100 lanes: 6,210.
     #[test]
     fn a_series_takes_about_as_much_as_the_documentation_says() {
         const LANES: u32 = 100;
@@ -1534,7 +1559,7 @@ mod tests {
         let text = metrics.render(0);
         let series = samples(&text).len() as u64;
         // With the version, and without the three states, which nothing reports in this test.
-        assert_eq!(series, 6209 + 1 - 3);
+        assert_eq!(series, 6210 + 1 - 3);
         let numbers = metrics.held() as u64;
         let counted = shape.bytes(LANES as usize);
         let (written, held, estimated) = (

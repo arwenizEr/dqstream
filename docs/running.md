@@ -550,6 +550,7 @@ off public networks. It shows no value of a record and no text of a message.
 | `dqstream_pipeline_state` | gauge, 0 or 1 | `pipeline`, `state` | 1 for the state of the pipeline as `/readyz` names it, 0 for the two others |
 | `dqstream_sink_failures_total` | counter | `pipeline`, `sink` | Failed attempts to give results to a sink or a notifier |
 | `dqstream_sink_dropped_results_total` | counter | `pipeline`, `sink` | Results an optional sink or a notifier asked for and did not get |
+| `dqstream_pipeline_restarts_total` | counter | `pipeline` | Times the pipeline was [started again](#when-a-pipeline-stops) after it had stopped |
 
 The names and labels may change before 1.0.
 
@@ -601,6 +602,9 @@ For alerts:
   of the topic, and before the first window of a partition is stored. An alert on its age needs
   `absent()` or `dqstream_pipeline_state` next to it. `max by (pipeline)` gives the newest
   result among the partitions this process holds.
+- A pipeline that stops is started again after 10 seconds at first, so its `stopped` state
+  often falls between two scrapes. `increase(dqstream_pipeline_restarts_total[15m]) > 0` shows
+  it; an attempt to start it that fails is not counted, and leaves the state `stopped`.
 - Once no pipeline is running the process exits, and the endpoint goes with it: alert on `up`
   as well.
 
@@ -612,7 +616,7 @@ more than 5 seconds to ask and to read the answer is cut off, and one that sends
 16 KiB gets no answer.
 
 With C checks, L lanes and S sinks and notifiers, R of them required sinks, a pipeline has at
-most `6 + 5C + 3CL + L + 2S - R` series, and the process has one more for its version: 80 for
-5 checks, 3 lanes and 1 sink, and 6,209 for 20 checks, 100 lanes and 2 sinks, one of them
+most `7 + 5C + 3CL + L + 2S - R` series, and the process has one more for its version: 81 for
+5 checks, 3 lanes and 1 sink, and 6,210 for 20 checks, 100 lanes and 2 sinks, one of them
 optional. A series takes about 100 bytes of the response; what
 the [memory budget](#memory-budget) counts for it is more.
