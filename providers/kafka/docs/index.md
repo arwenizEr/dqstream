@@ -165,7 +165,12 @@ its default settings, and the pipeline goes on. It does not create a source topi
 - Connections are plaintext unless `security` says otherwise. Kerberos and OAuth are not
   supported.
 - The source asks the client library to read ahead 16 MiB. The library may go beyond that by what
-  one fetch brings in (1 MiB per partition by default), so with many partitions and a group that
-  is behind, plan for more.
+  one fetch brings in (1 MiB per partition, 16 MiB in all), so with many partitions and a group that
+  is behind, plan for more. Keys, headers and what the library notes for each message come on top,
+  so with very small records it holds more than these figures.
+- [Several workers](../../../docs/running.md#several-workers) of a pipeline can share the topic. Each is
+  a consumer of the same group and reads ahead 16 MiB divided by their number, but at least 4 MiB. A
+  worker that gets no partition, because the group has more consumers than the topic has partitions,
+  is logged as a warning.
 - The topic is one name. A name that starts with `^`, which the client library takes as a
   pattern, is refused.

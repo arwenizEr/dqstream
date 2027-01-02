@@ -47,6 +47,10 @@ use crate::{
 /// wait doubles. One that ran for the longest wait begins with the first again.
 const RESTART: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(300));
 
+/// Most workers of a pipeline. Each has clients and threads of its own, and all are made before the
+/// memory budget is looked at, so a slip of the keyboard could take down every pipeline.
+const MOST_WORKERS: usize = 256;
+
 /// Collects the providers of a DQStream binary.
 #[derive(Debug, Default)]
 pub struct EngineBuilder {
@@ -162,14 +166,12 @@ pub struct Engine {
 struct Parts {
     /// Name of the pipeline.
     name: String,
-    /// Where the records come from.
-    source: Box<dyn Source>,
+    /// For each worker, where its records come from and its windows and checks. At least one.
+    workers: Vec<(Box<dyn Source>, Processor)>,
     /// The sinks the pipeline waits for, by the name logs call them.
     outputs: Vec<(String, Box<dyn Output>)>,
     /// The optional sinks and the notifiers.
     extras: Vec<Extra>,
-    /// Windows and checks of the pipeline.
-    processor: Processor,
     /// Keeps what has to survive a restart, if a check needs that.
     state: Option<FileStateStore>,
     /// The files the parts write, each with the part that writes it.
@@ -196,13 +198,16 @@ fn within_budget(
     };
     let mut planned = Vec::new();
     for parts in pipelines {
-        let footprint = parts
-            .processor
+        // The workers are all alike.
+        let Some((_, processor)) = parts.workers.first() else {
+            continue;
+        };
+        let footprint = processor
             .footprint(MAX_BATCH as u64)
             .map_err(|e| within(&format!("Pipeline '{}'", parts.name), e))?;
         planned.push(budget::Pipeline {
             name: &parts.name,
-            source: parts.source.as_ref(),
+            sources: parts.workers.iter().map(|(s, _)| s.as_ref()).collect(),
             outputs: &parts.outputs,
             extras: &parts.extras,
             footprint,
@@ -348,27 +353,63 @@ impl Engine {
 
         Ok(pipelines
             .into_iter()
-            .map(|parts| {
+            .filter_map(|parts| {
                 let name = parts.name.clone();
                 info!(pipeline = %name, "Spawning pipeline");
+                let mut workers = parts.workers.into_iter();
+                let (source, processor) = workers.next()?;
+                // Once for the pipeline, whatever the number of its workers.
                 let metered = metrics.map(|metrics| metrics.meter(parts.shape));
                 let mut runner = PipelineRunner::new(
                     parts.name,
-                    parts.source,
+                    source,
                     parts.outputs,
-                    parts.processor,
+                    processor,
                     cancel.child_token(),
                 )
                 .also_feeding(parts.extras)
                 .reporting(health.reporter(&name))
                 .within_budget(fits)
                 .measured(metered);
+                for (source, processor) in workers {
+                    runner = runner.with_worker(source, processor);
+                }
                 if let Some(state) = parts.state {
                     runner = runner.keeping(Box::new(state));
                 }
-                (name, tokio::spawn(async move { runner.run().await }))
+                Some((name, tokio::spawn(async move { runner.run().await })))
             })
             .collect())
+    }
+
+    /// Makes the source of each worker.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - the pipeline.
+    /// * `connections` - the named connections of the file.
+    fn sources(
+        &self,
+        config: &PipelineConfig,
+        connections: &Mapping,
+    ) -> Result<Vec<Box<dyn Source>>, Error> {
+        if config.workers.get() > MOST_WORKERS {
+            return Err(Error::Config(format!(
+                "workers: {} are more than the {MOST_WORKERS} a pipeline can have",
+                config.workers
+            )));
+        }
+        let source = || {
+            self.component(connections, &config.source.settings, |own| {
+                let mut source = self.registry.create_source(&config.source.kind, own)?;
+                if config.workers.get() > 1 {
+                    source.share(config.workers)?;
+                }
+                Ok(source)
+            })
+            .map_err(|e| within("source", e))
+        };
+        (0..config.workers.get()).map(|_| source()).collect()
     }
 
     /// Builds the source, output and checks of one configured pipeline, without starting it.
@@ -378,25 +419,20 @@ impl Engine {
     /// * `config` - one pipeline of the pipeline file.
     /// * `connections` - the connections of that file.
     fn assemble(&self, config: &PipelineConfig, connections: &Mapping) -> Result<Parts, Error> {
-        let source = self
-            .component(connections, &config.source.settings, |own| {
-                self.registry.create_source(&config.source.kind, own)
-            })
-            .map_err(|e| within("source", e))?;
-        let mut writes = named("source", source.writes());
+        let sources = self.sources(config, connections)?;
+        let mut writes = Vec::new();
+        for (at, source) in sources.iter().enumerate() {
+            let place = match at {
+                0 => "source".to_string(),
+                _ => format!("source (worker {})", at + 1),
+            };
+            writes.extend(named(&place, source.writes()));
+        }
+        let reads_from = sources.first().and_then(|source| source.reads_from());
         let mut outputs = Vec::new();
         let mut extras = Vec::new();
-        // What `/metrics` calls each sink and which results it asked for: the required ones in
-        // the order of `outputs`, the others in that of `extras`.
-        let (mut required, mut optional) = (Vec::new(), Vec::new());
         for (at, sink) in config.sinks.iter().enumerate() {
             let place = format!("sinks[{at}] ({})", sink.kind);
-            let series = (format!("sinks[{at}]"), sink.publish);
-            if sink.required {
-                required.push(series);
-            } else {
-                optional.push(series);
-            }
             let output = self
                 .component(connections, &sink.settings, |own| {
                     self.registry.create_output(&sink.kind, own)
@@ -405,7 +441,7 @@ impl Engine {
             // Without what they name, which may be what a variable held.
             if sink.kind == config.source.kind
                 && let Some(target) = output.writes_to()
-                && source.reads_from() == Some(target)
+                && reads_from.as_ref() == Some(&target)
             {
                 return Err(Error::Config(format!(
                     "{place}: writes to what the pipeline reads, so it would check its own results"
@@ -434,8 +470,6 @@ impl Engine {
         }
         for (at, notifier) in config.notifiers.iter().enumerate() {
             let place = format!("notifiers[{at}] ({})", notifier.kind);
-            // A notifier is offered only what alerts, and asked for all of that.
-            optional.push((format!("notifiers[{at}]"), Publish::All));
             let built = self
                 .component(connections, &notifier.settings, |own| {
                     self.registry.create_notifier(&notifier.kind, own)
@@ -448,7 +482,7 @@ impl Engine {
         }
 
         let (targets, records) = self.targets(config)?;
-        let shape = series(&config.name, &targets, &records, &required, &optional);
+        let shape = series(config, &targets, &records);
 
         let duration = |key: &str, text: &Option<String>| {
             text.as_deref()
@@ -462,8 +496,13 @@ impl Engine {
             duration: duration("window_duration", &processing.window_duration)?,
             idle: duration("idle_timeout", &processing.idle_timeout)?,
         };
-        let processor =
-            Processor::with_records(&config.name, source.stream(), limits, targets, records)?;
+        let mut workers = Vec::new();
+        for source in sources {
+            let (targets, records) = self.targets(config)?;
+            let processor =
+                Processor::with_records(&config.name, source.stream(), limits, targets, records)?;
+            workers.push((source, processor));
+        }
         let state = state_store(config)?;
         // A `state_file` that no check needs is never written.
         if let (Some(_), Some(path)) = (&state, &config.state_file) {
@@ -472,10 +511,9 @@ impl Engine {
         }
         Ok(Parts {
             name: config.name.clone(),
-            source,
+            workers,
             outputs,
             extras,
-            processor,
             state,
             writes,
             shape,
@@ -798,22 +836,14 @@ async fn supervise(
 ///
 /// # Arguments
 ///
-/// * `pipeline` - its name.
+/// * `config` - the pipeline, for its name and for its sinks and notifiers: `/metrics` calls
+///   each by its place in the file.
 /// * `targets` - its fields with their checks.
 /// * `records` - its records with their checks.
-/// * `required` - the sinks it waits for, in the order it tries them: what `/metrics` calls
-///   each, and which results it asked for.
-/// * `optional` - the same for its other sinks and its notifiers, in the order they are started.
-fn series(
-    pipeline: &str,
-    targets: &[TargetSpec],
-    records: &[RecordSpec],
-    required: &[(String, Publish)],
-    optional: &[(String, Publish)],
-) -> Shape {
+fn series(config: &PipelineConfig, targets: &[TargetSpec], records: &[RecordSpec]) -> Shape {
     // In the order the processor gives the results of a window: the checks of fields, then
     // those of records, whatever the order of the pipeline file.
-    let mut shape = Shape::new(pipeline);
+    let mut shape = Shape::new(&config.name);
     for target in targets {
         for check in &target.checks {
             shape.check(&target.field, &check.name);
@@ -824,11 +854,18 @@ fn series(
             shape.check(&record.name, &check.name);
         }
     }
-    for (place, publish) in required {
-        shape.sink(place, *publish, true);
+    // The sinks the pipeline waits for, in the order it tries them, then its other sinks and its
+    // notifiers, in the order they are started.
+    let sinks = || config.sinks.iter().enumerate();
+    for (at, sink) in sinks().filter(|(_, sink)| sink.required) {
+        shape.sink(&format!("sinks[{at}]"), sink.publish, true);
     }
-    for (place, publish) in optional {
-        shape.sink(place, *publish, false);
+    for (at, sink) in sinks().filter(|(_, sink)| !sink.required) {
+        shape.sink(&format!("sinks[{at}]"), sink.publish, false);
+    }
+    for at in 0..config.notifiers.len() {
+        // A notifier is offered only what alerts, and asked for all of that.
+        shape.sink(&format!("notifiers[{at}]"), Publish::All, false);
     }
     shape
 }

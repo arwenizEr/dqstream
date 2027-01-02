@@ -171,7 +171,7 @@ memory or hold itself to the figure. To enforce a limit, set one on the containe
 with room above the estimate.
 
 How many partitions a topic has is not known at start. The start is refused if the budget does not
-hold one partition for each pipeline. If it does, the log says how many partitions for each
+hold one partition for each [worker](#several-workers) of each pipeline. If it does, the log says how many partitions for each
 pipeline it holds (`partitions_that_fit`), and a pipeline that reads more of them warns once.
 
 The estimate adds up:
@@ -179,7 +179,7 @@ The estimate adds up:
 | Part | What is counted |
 |---|---|
 | The program | 16 MiB, once. An allowance, rounded up from the [measured](benchmarks.md) 14 to 18 MiB of one pipeline with 3 partitions at a steady load |
-| Kafka source | 16 MiB of read-ahead for each pipeline; for each partition 1 MiB of one fetch and 0.5 MiB of what the client keeps, an allowance from the measurement below |
+| Kafka source | 16 MiB of read-ahead for each pipeline, or 4 MiB for each worker if that is more; for each partition 1 MiB of one fetch and 0.5 MiB of what the client keeps, an allowance from the measurement below |
 | File source | Its read buffer of 256 KiB |
 | Kafka sink | 4 MiB of messages on their way |
 | `http` sink or notifier | 2 MiB for its connection and certificates, an allowance that was not measured |
@@ -191,7 +191,7 @@ The estimate adds up:
 | [Listed records](#records-that-break-a-rule) | `violations.max_records` of them, or `window_size` if less, for each partition and check |
 | [Alert counters](#alerts-after-several-failing-windows) | As many windows as they can remember, and the copy that is saved |
 | [Metrics](#metrics) | With `metrics_address` set, for each series 96 bytes and its labels as one line of the response text, nine times: the text that is served, the one being written with room to grow and its copy that is served next, and an older one for each of 4 connections. That is about 1.4 KiB for each series, where the text of one is about 100 bytes. The numbers behind it are counted three times |
-| Results | Those of the windows that 10,000 records can complete, and one more window of each partition, at 4 KiB a result, 1 KiB more for each field if it is about a record, and its listed records; twice, for the copy a sink writes, and 9 times more for each optional sink and notifier, which may have that many batches waiting |
+| Results | For each worker, those of the windows that 10,000 records can complete, and one more window of each partition, at 4 KiB a result, 1 KiB more for each field if it is about a record, and its listed records; twice, for the copy a sink writes, and 9 times more for each optional sink and notifier, which may have that many batches waiting |
 
 Small windows cost the most in results: with `window_size: 1`, one batch gives 10,000 results for
 each check.
@@ -205,11 +205,21 @@ It takes every part at its worst at the same time, so a process usually holds le
 | 24 partitions, the same checks | 54 MiB | about 272 MiB |
 | 24 partitions, `null_ratio` | 64 MiB | about 74 MiB |
 
+With [several workers](#several-workers), on five fields with every check that suits them, the higher
+of two runs, as peak / estimate in MiB:
+
+| Partitions | 1 worker | 3 workers | 6 workers |
+|---|---|---|---|
+| 3 | 52 / 68 | 51 / 71 | 50 / 114 |
+| 12 | 81 / 156 | 81 / 160 | 92 / 173 |
+| 24 | 91 / 274 | 102 / 278 | 119 / 291 |
+
 A budget can therefore refuse settings that would run in less. The estimate does not cover
 everything:
 
 - What the Kafka clients take beyond the read-ahead, the fetches, the queued messages and the
-  allowance for each partition: their bookkeeping for each message and broker.
+  allowance for each partition: their bookkeeping for each message and broker, and keys and headers.
+  With very small records that can be more than the read-ahead itself.
 - Records larger than usual: a fetch of one larger than 1 MiB, a line of a file, the text of an
   escaped string while it is read.
 - Windows that `window_duration` closes before they are full, which can give more results in one
@@ -218,6 +228,67 @@ everything:
 - Baseline files, and what the memory allocator keeps or rounds up.
 - A provider's source, check or sink that does not say what it holds. DQStream names each in a
   warning.
+
+## Several workers
+
+A pipeline reads and checks in one task, so it is as fast as one processor core. `workers` divides
+the partitions of its topic among several:
+
+```yaml
+version: 1
+pipelines:
+  - name: orders-quality
+    workers: 3
+    source: { kind: kafka, connection: "localhost:9092", topic: orders, group_id: dqstream-orders }
+    sinks: [{ kind: file, path: results.ndjson }]
+    processing: { window_size: 1000 }
+    targets:
+      - field: amount
+        extract: { mode: json_root, rule: "$.payload.amount" }
+        checks: [{ kind: null_ratio, config: { max_null_ratio: 0.05 } }]
+```
+
+- The default is 1 and the most is 256. The results are the same with any number, with the same `id`;
+  only their order between partitions differs.
+- Each worker is a consumer of the same group, so the broker gives it whole partitions. More workers
+  than partitions gain nothing: those left over do nothing, and DQStream warns. With 3 partitions,
+  2 workers are only as fast as the one that has two of them.
+- The workers share the sinks and notifiers. What they have ready at the same time is published
+  together, so a required sink that fails holds up all of them.
+- They stop and [start again](#when-a-pipeline-stops) together, and [`/readyz`](#health) shows one
+  state for the pipeline: `retrying` while any of them is.
+- A `file` source has one lane and refuses more than one worker.
+- [`alert_after`](#alerts-after-several-failing-windows) counts for the pipeline: a partition that goes
+  from one worker to another keeps its count, and so does a restart with another number of workers.
+
+### How many workers
+
+Choose for the busiest time and leave it there:
+
+> `workers` = the partitions of the topic or the processor cores DQStream may use, whichever is less
+
+| Partitions | Cores | `workers` |
+|---|---|---|
+| 3 | 4 | 3 |
+| 12 | 4 | 4, so that each has three partitions |
+| 12 | 1 | 1 |
+
+- If one worker keeps up at the busiest time, stay with 1.
+- Prefer a number that divides the partitions evenly. The worker with the most partitions is the
+  first that falls behind.
+- Several instances with the same `group_id` share the partitions, so count the workers of all of
+  them against the partitions, and the cores of each against its own workers.
+- The number is read at the start and does not follow the load. It need not: a worker without work
+  waits and takes next to nothing. At 100,000 records/s, 3 workers took 20 MiB and 0.38 to 0.39
+  cores, and 1 took 17 to 18 MiB and 0.35 to 0.37.
+- To change it, restart DQStream. It goes on from the last commit.
+- In a container, the processor limit counts as the cores. With a request below the limit, quiet
+  times reserve no more than they need.
+
+As a guide, with the checks of the [comparison](comparison.md) and 3 partitions, one worker fell behind
+at 500,000 records/s, and 3 workers kept up with 1,000,000 on 4 cores, using 2.4 of them
+([measurement](decisions.md#several-workers-on-four-cores-1-to-6-workers-tokio-threads-and-allocators-at-a-steady-rate)).
+Other checks, fields and record sizes give other figures, so try yours.
 
 ## Checks of several fields
 
@@ -483,10 +554,10 @@ What a variable held is kept out of messages like this:
 
 ## When a pipeline stops
 
-An error that trying again cannot fix, such as a refused login, stops the pipeline it happens in. The
-others go on, and it is started again from its last committed position after 10 seconds. If it stops
-again, the wait doubles each time, up to 5 minutes. After it ran for 5 minutes, the wait begins at
-10 seconds again.
+An error that trying again cannot fix, such as a refused login, stops the pipeline it happens in,
+with all its workers. The other pipelines go on, and it is started again from its last committed
+position after 10 seconds. If it stops again, the wait doubles each time, up to 5 minutes. After it
+ran for 5 minutes, the wait begins at 10 seconds again.
 
 - Each start may write results again, with the same `id`. A `file` source without a `position_file`
   reads its file from the beginning each time.
@@ -560,8 +631,12 @@ What is counted, and when:
   are committed. If its partition was taken away while the results were stored, it is not
   counted. A window that is read again after a restart or a rebalance is counted again, as
   its results are published again.
+- The series and counters are those of the whole pipeline, whatever the number of its
+  [workers](#several-workers): nothing is counted for each worker, and a partition has its
+  series once, whichever worker reads it.
 - `lane` is the partition of a Kafka topic. The series with a `lane` are removed when the
-  partition is taken away from this process, and the counters stay.
+  partition is taken away from this process, and the counters stay. A partition that only
+  moves from one worker to another keeps them.
 - The series with a `lane` and `dqstream_check_threshold` describe the last stored window. They
   are there from the first window that is stored, and they are removed when the pipeline stops
   or holds no partition any more. After a pipeline is

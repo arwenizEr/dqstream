@@ -14,7 +14,9 @@ use std::{
 use rdkafka::{
     ClientContext, TopicPartitionList,
     consumer::{ConsumerContext, Rebalance},
+    topic_partition_list::TopicPartitionListElem,
 };
+use tracing::warn;
 
 /// The context of a consumer: notes what each rebalance takes away, until the source asks.
 ///
@@ -22,6 +24,9 @@ use rdkafka::{
 /// that is read from it again is received.
 #[derive(Debug, Default)]
 pub(crate) struct Rebalances {
+    /// The topic, if several consumers of this process share it. One without a partition is then
+    /// a worker too many, and not an instance that stands by.
+    shared: Option<String>,
     /// Whether something lost waits to be taken. It is asked for every message, so that the
     /// lock is taken only after a rebalance.
     lost: AtomicBool,
@@ -39,6 +44,18 @@ struct Partitions {
 }
 
 impl Rebalances {
+    /// The context of one of several consumers that share a topic in this process.
+    ///
+    /// # Arguments
+    ///
+    /// * `topic` - for the log, when there is no partition for this consumer.
+    pub(crate) fn sharing(topic: String) -> Self {
+        Self {
+            shared: Some(topic),
+            ..Self::default()
+        }
+    }
+
     /// The partitions lost since the last call, in order.
     pub(crate) fn take_revoked(&self) -> Vec<i32> {
         if !self.lost.load(Ordering::Acquire) {
@@ -73,10 +90,16 @@ impl Rebalances {
 /// # Arguments
 ///
 /// * `list` - partitions of the one topic of the consumer.
-fn numbers(list: &TopicPartitionList) -> impl Iterator<Item = i32> {
-    list.elements()
-        .into_iter()
-        .map(|element| element.partition())
+fn numbers(list: &TopicPartitionList) -> Vec<i32> {
+    // `rdkafka` 0.36 reads an empty list through a null pointer, which ends a debug build.
+    if list.count() == 0 {
+        return Vec::new();
+    }
+    let elements = list.elements();
+    elements
+        .iter()
+        .map(TopicPartitionListElem::partition)
+        .collect()
 }
 
 impl ClientContext for Rebalances {}
@@ -86,7 +109,18 @@ impl ConsumerContext for Rebalances {
         let mut partitions = self.partitions();
         let Partitions { assigned, revoked } = &mut *partitions;
         match rebalance {
-            Rebalance::Assign(list) => assigned.extend(numbers(list)),
+            Rebalance::Assign(list) => {
+                assigned.extend(numbers(list));
+                if let Some(topic) = &self.shared
+                    && assigned.is_empty()
+                {
+                    warn!(
+                        topic,
+                        "No partition for a worker: its group has more consumers than the topic \
+                         has partitions"
+                    );
+                }
+            }
             // All of them with the eager protocol, only those that move with the cooperative one.
             Rebalance::Revoke(list) => {
                 for partition in numbers(list) {
@@ -132,6 +166,16 @@ mod tests {
         assert!(rebalances.is_revoked(1));
         assert_eq!(rebalances.take_revoked(), [0, 1]);
         assert!(!rebalances.is_revoked(1));
+        assert_eq!(rebalances.take_revoked(), [0; 0]);
+    }
+
+    #[test]
+    fn takes_an_assignment_without_a_partition() {
+        // As `librdkafka` hands it over: with no room for a partition either.
+        let none = TopicPartitionList::with_capacity(0);
+        let rebalances = Rebalances::sharing("t".into());
+        rebalances.pre_rebalance(&Rebalance::Assign(&none));
+        rebalances.pre_rebalance(&Rebalance::Revoke(&none));
         assert_eq!(rebalances.take_revoked(), [0; 0]);
     }
 

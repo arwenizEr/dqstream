@@ -117,6 +117,15 @@ Performance rules built into the interfaces:
 - Checks are synchronous and keep a bounded accumulator; no allocation per value is required.
 - A position is a `lane` (partition) and an ordered number. Sources that cannot replay from a
   position cannot promise at-least-once delivery and are out of scope until designed for.
+- A source is read by one task. For [several workers](../running.md#several-workers) the engine
+  builds one source for each, and `Source::share` tells it how many there are. The broker divides the
+  lanes, so that workers share nothing for each record. Only the counts of
+  [`alert_after`](../running.md#alerts-after-several-failing-windows) and their state file are shared:
+  they are touched when a lane is first read, when a window closes and before a commit. The reasons are in
+  [decisions](../decisions.md#several-workers-for-one-pipeline-a-consumer-each-vs-one-consumer-vs-a-thread-each).
+
+- An output is used by one task too, whatever the number of workers. They hand it their results over a
+  queue, and what waits there is published together, so an output needs to know nothing about workers.
 
 ## Configuration
 

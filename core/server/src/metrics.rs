@@ -282,7 +282,7 @@ impl Shape {
         let numbers = checks
             .saturating_mul(size_of::<CheckCounts>() as u64)
             .saturating_add(lanes.saturating_mul(
-                NODE + (size_of::<Lane>() + size_of::<usize>()) as u64
+                NODE + (size_of::<Lane>() + size_of::<usize>() + size_of::<(u32, usize)>()) as u64
                     + checks * size_of::<LaneCheck>() as u64,
             ))
             .saturating_add((self.sinks.len() * size_of::<SinkCounts>()) as u64);
@@ -341,6 +341,8 @@ struct Lane {
     stored_at: u64,
     /// Which run of [`Numbers::last`] holds its checks.
     slot: usize,
+    /// The worker that stored them.
+    worker: usize,
 }
 
 /// The numbers of one pipeline that change while it runs.
@@ -363,6 +365,10 @@ struct Numbers {
     last: Vec<LaneCheck>,
     /// Slots of lanes that were taken away, to be used again.
     free: Vec<usize>,
+    /// Lanes that another worker has stored a window of, each with a worker that had it before
+    /// and has not said yet that it lost it. What such a worker still stores is of before the
+    /// move.
+    lost: Vec<(u32, usize)>,
 }
 
 /// What was counted for one sink or notifier. Its tasks count too, so these are atomic.
@@ -410,17 +416,16 @@ impl Meter {
     ///
     /// # Arguments
     ///
+    /// * `worker` - the number of the worker whose results they are. The last values of a lane
+    ///   are those of the worker that has it: what a worker stores that lost the lane to
+    ///   another and has not noticed yet is counted, and describes no last window.
     /// * `results` - the results of whole windows, those of one window together and in the
     ///   order of the checks.
-    pub(crate) fn add(&self, results: &[CheckResult]) {
+    pub(crate) fn add(&self, worker: usize, results: &[CheckResult]) {
         if results.is_empty() {
             return;
         }
-        let stored_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-            });
+        let stored_at = now();
         let shapes = &self.shape.checks;
         let mut numbers = self.numbers.lock().unwrap_or_else(PoisonError::into_inner);
         let Numbers {
@@ -431,13 +436,14 @@ impl Meter {
             lanes,
             last,
             free,
+            lost,
             restarts: _,
         } = &mut *numbers;
         // The window the last result was of, the place of the next check in it, and where the
         // last values of its lane are, so that the lane is looked up once for a window.
         let mut window = None;
         let mut next = 0;
-        let mut held: Option<(u32, usize)> = None;
+        let mut held: Option<(u32, Option<usize>)> = None;
         for result in results {
             let of = (result.window.lane, result.window.first_position);
             let named = |shape: &CheckShape| {
@@ -482,18 +488,36 @@ impl Meter {
             let slot = match held {
                 Some((lane, slot)) if lane == result.window.lane => slot,
                 _ => {
-                    let lane = lanes.entry(result.window.lane).or_insert_with(|| {
-                        let slot = free.pop().unwrap_or_else(|| {
-                            let slot = last.len() / shapes.len();
-                            last.resize(last.len() + shapes.len(), LaneCheck::default());
-                            slot
+                    let slot = if lost.contains(&(result.window.lane, worker)) {
+                        None
+                    } else {
+                        let lane = lanes.entry(result.window.lane).or_insert_with(|| {
+                            let slot = free.pop().unwrap_or_else(|| {
+                                let slot = last.len() / shapes.len();
+                                last.resize(last.len() + shapes.len(), LaneCheck::default());
+                                slot
+                            });
+                            Lane {
+                                stored_at,
+                                slot,
+                                worker,
+                            }
                         });
-                        Lane { stored_at, slot }
-                    });
-                    lane.stored_at = stored_at;
-                    held = Some((result.window.lane, lane.slot));
-                    lane.slot
+                        if lane.worker != worker {
+                            // The lane moved: until the worker of before says that it lost the
+                            // lane, what it stores is older than this.
+                            lost.push((result.window.lane, lane.worker));
+                            lane.worker = worker;
+                        }
+                        lane.stored_at = stored_at;
+                        Some(lane.slot)
+                    };
+                    held = Some((result.window.lane, slot));
+                    slot
                 }
+            };
+            let Some(slot) = slot else {
+                continue;
             };
             if let Some(last) = last.get_mut(slot * shapes.len() + at) {
                 *last = LaneCheck {
@@ -509,14 +533,27 @@ impl Meter {
         }
     }
 
-    /// Removes the series of a lane that was taken away.
+    /// Removes the series of a lane that was taken away, unless another worker has stored a
+    /// window of it since: then the lane only moved, and the series are of that worker.
     ///
     /// # Arguments
     ///
+    /// * `worker` - the number of the worker that lost the lane.
     /// * `lane` - the lane.
-    pub(crate) fn forget(&self, lane: u32) {
+    pub(crate) fn forget(&self, worker: usize, lane: u32) {
         let per = self.shape.checks.len();
         let mut numbers = self.numbers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = numbers.lost.iter().position(|of| *of == (lane, worker)) {
+            numbers.lost.swap_remove(at);
+            return;
+        }
+        if numbers
+            .lanes
+            .get(&lane)
+            .is_none_or(|of| of.worker != worker)
+        {
+            return;
+        }
         let Some(Lane { slot, .. }) = numbers.lanes.remove(&lane) else {
             return;
         };
@@ -542,6 +579,7 @@ impl Meter {
         numbers.lanes.clear();
         numbers.last.clear();
         numbers.free.clear();
+        numbers.lost.clear();
         for check in &mut numbers.checks {
             check.threshold = None;
         }
@@ -706,6 +744,7 @@ impl Metrics {
                     + numbers.lanes.len() * size_of::<Lane>()
                     + numbers.last.capacity() * size_of::<LaneCheck>()
                     + numbers.free.capacity() * size_of::<usize>()
+                    + numbers.lost.capacity() * size_of::<(u32, usize)>()
                     + sinks.len() * size_of::<SinkCounts>()
             })
             .sum()
@@ -835,7 +874,7 @@ impl Metrics {
         let mut line = [0; REQUEST_LINE];
         let mut length = 0;
         // How many line ends in a row were read last, carriage returns left out: two end the
-        // headers. Closing a connection with unread data could cut off the response.
+        // headers.
         let mut ends = 0;
         let mut first = true;
         let mut taken = 0;
@@ -861,6 +900,10 @@ impl Metrics {
                     length += 1;
                 }
                 first &= *byte != b'\n';
+                // What follows the headers in this read is a body, and is not looked at.
+                if ends == 2 {
+                    break;
+                }
             }
         }
         let request = String::from_utf8_lossy(&line[..length]);
@@ -883,8 +926,27 @@ impl Metrics {
         );
         stream.write_all(head.as_bytes()).await?;
         stream.write_all(body.as_bytes()).await?;
-        stream.shutdown().await
+        stream.shutdown().await?;
+        // A body that is still on its way is taken until the client closes: closing with unread
+        // data could cut off the response. No more of it than of any request.
+        while taken <= REQUEST {
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            taken += read;
+        }
+        Ok(())
     }
+}
+
+/// The time in milliseconds since 1970.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Writes a number as the text format spells it.
@@ -1081,12 +1143,15 @@ mod tests {
     fn counts_a_window_once_and_each_result_by_its_status() {
         let metrics = Metrics::default();
         let metered = metrics.meter(shape());
-        metered.meter().add(&[
-            result("amount", "null_ratio", 0, 0, "passed"),
-            result("order", "rule", 0, 0, "failed"),
-            result("amount", "null_ratio", 0, 10, "error"),
-            result("order", "rule", 0, 10, "passed"),
-        ]);
+        metered.meter().add(
+            0,
+            &[
+                result("amount", "null_ratio", 0, 0, "passed"),
+                result("order", "rule", 0, 0, "failed"),
+                result("amount", "null_ratio", 0, 10, "error"),
+                result("order", "rule", 0, 10, "passed"),
+            ],
+        );
         let text = metrics.render(0);
         let samples = samples(&text);
         for line in [
@@ -1120,7 +1185,7 @@ mod tests {
         let metered = metrics.meter(shape());
         metered
             .meter()
-            .add(&[result("order", "rule", 3, 0, "failed")]);
+            .add(0, &[result("order", "rule", 3, 0, "failed")]);
         let text = metrics.render(0);
         assert!(text.contains(
             r#"dqstream_check_failed{pipeline="orders",target="order",check="rule",lane="3"} 1"#
@@ -1134,11 +1199,14 @@ mod tests {
     fn a_lane_that_is_taken_away_loses_its_series_and_keeps_the_counters() {
         let metrics = Metrics::default();
         let metered = metrics.meter(shape());
-        metered.meter().add(&[
-            result("amount", "null_ratio", 0, 0, "passed"),
-            result("amount", "null_ratio", 1, 0, "passed"),
-        ]);
-        metered.meter().forget(0);
+        metered.meter().add(
+            0,
+            &[
+                result("amount", "null_ratio", 0, 0, "passed"),
+                result("amount", "null_ratio", 1, 0, "passed"),
+            ],
+        );
+        metered.meter().forget(0, 0);
         let text = metrics.render(0);
         assert!(!text.contains(r#"lane="0""#), "{text}");
         assert!(
@@ -1147,18 +1215,75 @@ mod tests {
         assert!(text.contains(r#"dqstream_windows_total{pipeline="orders"} 2"#));
     }
 
+    /// What the pipeline says of the check `amount`/`null_ratio` in lane 0: whether it failed.
+    fn failed_in_lane_0(metrics: &Metrics) -> Option<String> {
+        let series = r#"dqstream_check_failed{pipeline="orders",target="amount",check="null_ratio",lane="0"} "#;
+        let text = metrics.render(0);
+        let (_, rest) = text.split_once(series)?;
+        rest.lines().next().map(str::to_owned)
+    }
+
+    #[test]
+    fn a_lane_that_moved_keeps_the_series_the_next_worker_wrote() {
+        let metrics = Metrics::default();
+        let metered = metrics.meter(shape());
+        let meter = metered.meter();
+        meter.add(0, &[result("amount", "null_ratio", 0, 0, "passed")]);
+        // The next worker stores a window before the one of before hears that it lost the lane.
+        meter.add(1, &[result("amount", "null_ratio", 0, 10, "failed")]);
+        meter.forget(0, 0);
+        assert_eq!(failed_in_lane_0(&metrics).as_deref(), Some("1"));
+
+        // And back: the worker of before has said that it lost the lane, so it has it again.
+        meter.add(0, &[result("amount", "null_ratio", 0, 20, "passed")]);
+        meter.forget(1, 0);
+        assert_eq!(failed_in_lane_0(&metrics).as_deref(), Some("0"));
+
+        // Only the worker that has the lane removes its series.
+        meter.forget(1, 0);
+        assert_eq!(failed_in_lane_0(&metrics).as_deref(), Some("0"));
+        meter.forget(0, 0);
+        assert_eq!(failed_in_lane_0(&metrics), None);
+    }
+
+    #[test]
+    fn a_worker_that_lost_a_lane_counts_and_does_not_describe_it_any_more() {
+        let metrics = Metrics::default();
+        let metered = metrics.meter(shape());
+        let meter = metered.meter();
+        meter.add(0, &[result("amount", "null_ratio", 0, 0, "passed")]);
+        meter.add(1, &[result("amount", "null_ratio", 0, 10, "failed")]);
+        // Not having heard of the loss yet, the worker of before stores an older window.
+        meter.add(0, &[result("amount", "null_ratio", 0, 0, "passed")]);
+        assert_eq!(failed_in_lane_0(&metrics).as_deref(), Some("1"));
+        let text = metrics.render(0);
+        assert!(
+            text.contains(r#"dqstream_windows_total{pipeline="orders"} 3"#),
+            "{text}"
+        );
+
+        // When it hears, the lane is still that of the other worker.
+        meter.forget(0, 0);
+        assert_eq!(failed_in_lane_0(&metrics).as_deref(), Some("1"));
+        meter.forget(1, 0);
+        assert_eq!(failed_in_lane_0(&metrics), None);
+    }
+
     #[test]
     fn gives_the_place_of_a_lane_that_was_taken_away_to_the_next_one() {
         let metrics = Metrics::default();
         let metered = metrics.meter(shape());
-        metered.meter().add(&[
-            result("amount", "null_ratio", 0, 0, "failed"),
-            result("amount", "null_ratio", 1, 0, "passed"),
-        ]);
-        metered.meter().forget(0);
+        metered.meter().add(
+            0,
+            &[
+                result("amount", "null_ratio", 0, 0, "failed"),
+                result("amount", "null_ratio", 1, 0, "passed"),
+            ],
+        );
+        metered.meter().forget(0, 0);
         metered
             .meter()
-            .add(&[result("order", "rule", 2, 0, "failed")]);
+            .add(0, &[result("order", "rule", 2, 0, "failed")]);
 
         let text = metrics.render(0);
         let failed: Vec<&str> = samples(&text)
@@ -1185,7 +1310,7 @@ mod tests {
                 result("order", "rule", 0, 7, "passed"),
             ]
         };
-        metered.meter().add(&[window(), window()].concat());
+        metered.meter().add(0, &[window(), window()].concat());
 
         let text = metrics.render(0);
         assert!(
@@ -1204,9 +1329,10 @@ mod tests {
         let metered = metrics.meter(shape());
         let mut undecided = result("amount", "null_ratio", 1, 0, "error");
         undecided.threshold = None;
-        metered
-            .meter()
-            .add(&[result("amount", "null_ratio", 0, 0, "passed"), undecided]);
+        metered.meter().add(
+            0,
+            &[result("amount", "null_ratio", 0, 0, "passed"), undecided],
+        );
 
         let text = metrics.render(0);
         let limit =
@@ -1220,7 +1346,7 @@ mod tests {
         let first = metrics.meter(shape());
         first
             .meter()
-            .add(&[result("amount", "null_ratio", 0, 0, "passed")]);
+            .add(0, &[result("amount", "null_ratio", 0, 0, "passed")]);
         first.meter().failed(0);
         drop(first);
         let stopped = metrics.render(0);
@@ -1237,7 +1363,7 @@ mod tests {
         );
         again
             .meter()
-            .add(&[result("amount", "null_ratio", 0, 10, "passed")]);
+            .add(0, &[result("amount", "null_ratio", 0, 10, "passed")]);
         let text = metrics.render(0);
         assert!(
             text.contains(r#"dqstream_windows_total{pipeline="orders"} 2"#),
@@ -1327,10 +1453,13 @@ mod tests {
         let metered = metrics.meter(shape.clone());
         let lanes = 50;
         for lane in 0..lanes {
-            metered.meter().add(&[
-                result("amount", "null_ratio", lane, 0, "failed"),
-                result("order", "rule", lane, 0, "failed"),
-            ]);
+            metered.meter().add(
+                0,
+                &[
+                    result("amount", "null_ratio", lane, 0, "failed"),
+                    result("order", "rule", lane, 0, "failed"),
+                ],
+            );
         }
         let text = metrics.render(0);
         let counted = shape.bytes(lanes as usize);
@@ -1380,7 +1509,7 @@ mod tests {
         let metered = metrics.meter(shape());
         metered
             .meter()
-            .add(&[result("amount", "null_ratio", 0, 0, "passed")]);
+            .add(0, &[result("amount", "null_ratio", 0, 0, "passed")]);
         tokio::spawn(metrics.clone().serve(listener));
 
         // More headers than the first read takes, as a scraper sends them.
@@ -1409,6 +1538,35 @@ mod tests {
             posted.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
             "{posted}"
         );
+    }
+
+    #[tokio::test]
+    async fn answers_a_request_that_has_a_body_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("an address");
+        tokio::spawn(Metrics::default().serve(listener));
+
+        // Headers and body in one write, as `curl -d` sends them, and a body of several reads.
+        for body in ["a=1".to_owned(), "x".repeat(8 * 1024)] {
+            let head = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+            for (request, status) in [
+                ("POST /metrics", "405 Method Not Allowed"),
+                ("GET /metrics", "200 OK"),
+            ] {
+                let request = format!("{request} HTTP/1.1\r\nHost: x\r\n{head}");
+                let answered = tokio::time::timeout(super::PATIENCE / 2, ask(address, &request));
+                let answer = answered.await.expect("answered at once");
+                assert!(
+                    answer.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+                    "{answer}"
+                );
+                let (head, text) = answer.split_once("\r\n\r\n").expect("a head and a body");
+                assert!(
+                    head.contains(&format!("Content-Length: {}", text.len())),
+                    "cut off: {answer}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1441,11 +1599,14 @@ mod tests {
             value["alert"] = serde_json::json!({ "consecutive_failures": 2, "firing": firing });
             serde_json::from_value::<CheckResult>(value).expect("a result")
         };
-        metered.meter().add(&[
-            alerting(0, true),
-            result("order", "rule", 0, 0, "failed"),
-            alerting(1, false),
-        ]);
+        metered.meter().add(
+            0,
+            &[
+                alerting(0, true),
+                result("order", "rule", 0, 0, "failed"),
+                alerting(1, false),
+            ],
+        );
 
         let text = metrics.render(0);
         let firing: Vec<&str> = samples(&text)
@@ -1470,7 +1631,7 @@ mod tests {
         let mut unknown = result("order", "rule", 0, 0, "failed");
         unknown.observed = Some(f64::NAN);
         unknown.threshold = Some(f64::NEG_INFINITY);
-        metered.meter().add(&[endless, unknown]);
+        metered.meter().add(0, &[endless, unknown]);
 
         let text = metrics.render(0);
         for line in [
@@ -1486,13 +1647,16 @@ mod tests {
     fn the_limit_goes_with_the_last_lane() {
         let metrics = Metrics::default();
         let metered = metrics.meter(shape());
-        metered.meter().add(&[
-            result("amount", "null_ratio", 0, 0, "passed"),
-            result("amount", "null_ratio", 1, 0, "passed"),
-        ]);
-        metered.meter().forget(0);
+        metered.meter().add(
+            0,
+            &[
+                result("amount", "null_ratio", 0, 0, "passed"),
+                result("amount", "null_ratio", 1, 0, "passed"),
+            ],
+        );
+        metered.meter().forget(0, 0);
         assert!(metrics.render(0).contains("dqstream_check_threshold{"));
-        metered.meter().forget(1);
+        metered.meter().forget(0, 1);
         assert!(!metrics.render(0).contains("dqstream_check_threshold{"));
     }
 
@@ -1553,7 +1717,7 @@ mod tests {
                     serde_json::from_value(value).expect("a result")
                 })
                 .collect();
-            metered.meter().add(&window);
+            metered.meter().add(0, &window);
         }
 
         let text = metrics.render(0);
@@ -1582,7 +1746,7 @@ mod tests {
         let first = metrics.body().await;
         metered
             .meter()
-            .add(&[result("amount", "null_ratio", 0, 0, "passed")]);
+            .add(0, &[result("amount", "null_ratio", 0, 0, "passed")]);
         assert!(Arc::ptr_eq(&first, &metrics.body().await));
         tokio::time::advance(super::REFRESH).await;
         let second = metrics.body().await;

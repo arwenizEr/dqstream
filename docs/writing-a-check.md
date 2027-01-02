@@ -285,7 +285,9 @@ A provider outside this repository does the same in its own binary: see
 ### Sources and outputs
 
 The smallest examples are the file [source](../providers/standard/src/file_source.rs) and
-[output](../providers/standard/src/file_output.rs).
+[output](../providers/standard/src/file_output.rs). Starting points for a broker, not finished and not
+part of the build, are the sources for [Apache Iggy](../examples/provider-iggy) and
+[Redis Streams](../examples/provider-redis).
 
 - A **source** lends each payload to the engine. A record has a [`lane`](glossary.md) (an ordered part, such as a
   partition) and a `position` that only grows and can be read again. `commit` stores how far the
@@ -302,6 +304,10 @@ The smallest examples are the file [source](../providers/standard/src/file_sourc
 - A source whose lanes can be taken away reports them with `RecordHandler::revoked`, or with the
   callback of `stand_by`, and its `commit` leaves out a lane that is lost and not reported
   yet.
+- A source that several workers can read together accepts `share`. A lane must belong to one of
+  them at a time, and each must get one if there are enough, as with a Kafka consumer group. The
+  default refuses, which is right for a source that would read the whole stream each time. The
+  engine calls it for a pipeline with [`workers`](running.md#several-workers) above 1.
 - An **output** returns `Ok` from `publish` only when the results are stored.
 - A source or output that writes files returns every one of them from `writes`, temporary files
   too, so that the engine can refuse two parts that write the same file. The default is none. An
@@ -330,6 +336,7 @@ Every source and output has to pass the kit in `dqstream_sdk::conformance`, and 
 | Source | `commit` of an empty slice succeeds and does nothing, and the same positions can be committed twice |
 | Source | a record that the handler does not take ends the `poll`, is not counted, and comes first and unchanged in the next one |
 | Source | a lane that is taken away and not reported yet is left out of `commit`, and is reported by `stand_by` or the next `poll`; only for a source whose fixture can take a lane away (`take_away`) |
+| Source | `share` refuses with `Error::Config`, or two sources that accepted it hand over every record between them, each lane by one of the two, and both get a lane if there are two |
 | Output | `publish` returns `Ok` only when the results can be read back, and it takes an empty slice and the same results twice |
 | Both | a source or output that cannot work reports the kind of error you say it must: `Error::Config`, `Error::Transient` or `Error::Permanent` |
 | Check | windows of 1,000 and of 4,000 records make as many allocations, so that `observe` allocates nothing for each record |

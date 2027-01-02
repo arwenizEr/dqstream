@@ -25,6 +25,138 @@ How and when to add an entry is in the [project standards](standards.md#comparis
 
 ## Entries
 
+### Several workers on four cores: 1 to 6 workers, Tokio threads and allocators at a steady rate
+
+- **Date and version:** 2027-01-02, `0.1.0-rc.3` at commit `7cf7259` of the branch of issue
+  [#203](https://github.com/cetingokhan/dqstream/issues/203) (also [#201](https://github.com/cetingokhan/dqstream/issues/201)
+  and [#205](https://github.com/cetingokhan/dqstream/issues/205))
+- **Goal:** to see whether the chosen design carries 700,000 records/s on four cores before it is
+  merged, and whether anything around it still makes it cheaper.
+- **Options:** 1, 2, 3, 4 and 6 workers on 3, 4 and 12 partitions; with 3 workers also 2 and 3 Tokio
+  threads instead of 4, and jemalloc 5 and mimalloc 3 preloaded instead of the system allocator.
+- **Metrics:** whether the rate is sustained, latency, peak memory and processor time.
+- **Benchmark:** the `load` scenario with `--checks compared`, 60 s a step, windows of 1 s, with a
+  temporary setting for the workers. Engine on 4 cores, Kafka 3.9.0 with its data in memory on 7 and
+  the generator on 5 others of an Intel Xeon 8452Y. Five runs of 3 workers at 700,000, one or two of
+  the rest.
+- **Result:** 3 workers sustained 700,000 records/s in five of five runs, with a median of 8 ms, a 99th
+  percentile of 12 to 17 ms, 26 to 28 MiB and 1.65 to 1.76 cores, and 1,000,000 in one run with 2.4
+  cores; one worker did not sustain 500,000. The other numbers of workers sustained 700,000 as well,
+  2 of them on 3 partitions with a 99th percentile of 82 ms. At 800,000, fewer threads or another
+  allocator took 1.90 to 1.95 cores against 1.96 to 2.04, which is about what runs of the same
+  settings differ by, and jemalloc and mimalloc more memory (36 and 53 MiB against 28 to 41). With a
+  delay of 0.5 ms on the network (`tc netem`), 3 workers on 12 partitions sustained 700,000, but on 3
+  partitions 300,000 and not 500,000, and one worker not 300,000, neither before this change.
+- **Chosen:** the design as it is, with the default threads and the system allocator.
+
+### Required sinks of several workers: one task that publishes for all vs a producer each, one shared or a lock
+
+- **Date and version:** 2027-01-01, `0.1.0-rc.3` at commit `9d1f9c8` (issue [#203](https://github.com/cetingokhan/dqstream/issues/203))
+- **Goal:** to choose how the workers of a pipeline reach its required sinks: the highest rate first,
+  then the least memory and processor time.
+- **Options:** (a) one sink behind a lock that is held for a publish; (b) a sink, and so a Kafka
+  producer, for each worker; (c) a sink for each worker on one Kafka producer or HTTP client; (d) one
+  task that owns the sinks, is handed the results over a bounded queue and publishes together what
+  waits. (b) and (c) need a new method of `Output`, and a file cannot do either.
+- **Metrics:** records per second, peak memory and processor time while working off a backlog, and
+  the latency at 300,000 records/s.
+- **Benchmark:** a throwaway prototype; 5.4 million records of 1 KiB, five fields with every check
+  that suits them. Engine on 6 cores and Kafka 3.9.0, its data in memory, on 6 others of an Intel
+  Xeon 8452Y; an HTTP server that answers after 5 ms. Three or five runs in alternation, medians.
+- **Result:** the rates are in the table; with one worker, publishing in a task of its own costs
+  nothing (442,000 against 443,000 records/s). With windows of 300 or 1,000 records (d) is the
+  fastest or within the noise of it, and with 100 it is 11 to 20% slower than (b), probably because
+  one task writes all the results. Memory is level except with windows of 100, where the lock peaks at
+  119 MiB against 84 to 90 with 3 workers, and (d) at 166 against 140 for (b) with 6; processor time
+  for each record is the same within 5%. The latency with three workers is the same for all, a median
+  of 6 ms and a 99th percentile of 9 to 10. With a round trip of 0.5 ms (`tc netem`) the runs vary
+  by up to a factor of two, and only the lock is clearly slower.
+- **Chosen:** (d): the fastest or level at the usual window sizes, for every sink and without a change
+  to the SDK. It replaces (c) for Kafka and (a) for the rest, which the
+  [earlier entry](#required-sinks-of-several-workers-one-behind-a-lock-vs-a-producer-each-vs-one-producer-without-a-lock)
+  chose without having tried (d). A sink for each worker stays possible where small windows make it
+  worth it.
+
+| Thousand records/s | (a) lock | (b) each | (c) shared | (d) one task |
+|---|---|---|---|---|
+| Kafka, 3 workers, 3 partitions, windows of 1,000 | 535 | 1,276 | 1,158 | 1,333 |
+| Kafka, 6 workers, 12 partitions, windows of 1,000 | 540 | 1,808 | 1,771 | 1,783 |
+| Kafka, 6 workers, 12 partitions, windows of 300 | not measured | 1,582 | 1,585 | 1,628 |
+| Kafka, 3 workers, 3 partitions, windows of 100 | 482 | 904 | 810 | 725 |
+| Kafka, 6 workers, 12 partitions, windows of 100 | not measured | 1,228 | 1,157 | 1,098 |
+| File, 3 workers, windows of 1,000 | 574 | not possible | not possible | 1,235 |
+| HTTP, 3 workers, windows of 1,000 | 437 | not measured | 930 | 1,073 |
+| HTTP, 3 workers, windows of 100 | not measured | not measured | 418 | 335 |
+
+### Read-ahead of several Kafka consumers: divided vs a fixed size, and a wait of 10 ms vs 1 ms
+
+- **Date and version:** 2026-12-31, `0.1.0-rc.3` at commit `ef1ada6` (issue [#202](https://github.com/cetingokhan/dqstream/issues/202))
+- **Goal:** to choose how much each worker of a pipeline reads ahead, and how long it waits once that
+  is reached (`fetch.queue.backoff.ms`, 10 ms until now): the highest rate first, then the least
+  memory.
+- **Options:** (a) the 16 MiB of one consumer divided by the number of workers, at least 8 MiB each,
+  10 ms; (b) the same, at least 4 MiB each, 1 ms; (c) 4 MiB for every consumer, also a single one,
+  1 ms. With 4 MiB, `fetch.max.bytes` was measured both left to the client, which lowers it to 4
+  MiB, and set to 16 MiB. Dividing without a least size, or with 4 MiB and 10 ms, was dropped after
+  an earlier series on an Apple M2 Pro: six workers on 12 partitions read 1.94 (2.7 MiB) and 2.97
+  million records/s (4 MiB) against 3.26 million with 8 MiB.
+- **Metrics:** records per second and peak memory while working off a backlog, and how far the
+  partitions drift apart.
+- **Benchmark:** a throwaway prototype with one Kafka producer for all workers; 2 or 4 million records
+  of 1 KiB, five fields with four checks each, windows of 1,000 records. Engine on 8 cores and Kafka
+  3.9.0, its data in memory, on 8 others of an Intel Xeon 8452Y; three or five runs in alternation,
+  medians. Without a delay between them, and with a round trip of 0.5 ms (`tc netem`).
+- **Result:** from 12 partitions, (a) and (b) are equally fast within the noise: 1.19 and 1.14
+  million records/s with 3 workers, at 75 and 77 MiB, and 2.12 and 2.14 million with 6, at 111 and
+  82 MiB; with the delay 0.97 million both with 3, and 1.76 and 1.75 million with 6. (c) does as
+  well without a delay, but with it one worker reads 241,000 instead of 324,000 records/s and two
+  read 544,000 instead of 641,000, because less is read ahead than one fetch brings (1 MiB for each
+  partition); 8 MiB for one worker still reads only 279,000. With `fetch.max.bytes` at 4 MiB, the 12
+  partitions of one worker drift 295,000 records apart on average, with 16 MiB 2,000. For one worker
+  with 16 MiB, waiting 1 or 10 ms makes no difference in speed, memory or processor time.
+- **Chosen:** (b), with `fetch.max.bytes` set to 16 MiB. A worker's share shrinks with its
+  partitions, so it stays above what a fetch brings up to 16 partitions in all, and the short wait
+  makes 4 MiB enough. A single worker keeps 16 MiB and 10 ms: asking more often gains it nothing.
+
+### Required sinks of several workers: one behind a lock vs a producer each vs one producer without a lock
+
+- **Date and version:** 2026-12-31, `0.1.0-rc.3` at commit `ef1ada6` (issues [#202](https://github.com/cetingokhan/dqstream/issues/202)
+  and [#203](https://github.com/cetingokhan/dqstream/issues/203))
+- **Goal:** to see what it costs if the workers of a pipeline share its sink, before #203 is built.
+- **Options:** (a) one sink behind a lock that is held for a publish; (b) a sink, and so a Kafka
+  producer, for each worker; (c) a sink for each worker, all with one Kafka producer.
+- **Metrics:** records per second and peak memory while working off a backlog.
+- **Benchmark:** the prototype above, with 8 million records in 3 partitions, 3 workers with 5.3 MiB
+  of read-ahead each and a wait of 10 ms; engine on 4 cores and Kafka on 8 others of an Apple M2
+  Pro, in Docker; three runs of (a) and (b), four of (c), medians.
+- **Result:** (a) read 0.93 million records/s, (b) 1.78 and (c) 1.74 million, against 0.83 million
+  with one worker. Memory was 50, 47 and 47 MiB. The lock is held while the broker confirms the
+  results, so the workers wait for each other. The difference between (b) and (c) is within the noise.
+- **Chosen:** (c) for Kafka, to be built with #203: as fast as (b), with one connection. A sink that
+  cannot be shared this way, such as a file, still needs (a).
+
+### Several workers for one pipeline: a consumer each vs one consumer vs a thread each
+
+- **Date and version:** 2026-12-31, `0.1.0-rc.3` at commit `ef1ada6` (issues [#201](https://github.com/cetingokhan/dqstream/issues/201)
+  and [#202](https://github.com/cetingokhan/dqstream/issues/202))
+- **Goal:** to let one pipeline use several cores: the highest rate first, then the least memory.
+- **Options:** (a) a consumer of the same group, windows and a Tokio task for each worker, as
+  DataFusion runs a task for each partition of its input; (b) the same, with a thread and a runtime
+  for each worker, as the shards of the Apache Iggy server have, but without pinning them to cores;
+  (c) one consumer, with a queue and a task for each partition. Handing records from one task to
+  others, as DataFusion does to repartition, was left out: windows belong to a partition already, and
+  records would be copied.
+- **Metrics:** records per second, peak memory and processor time per record on a backlog.
+- **Benchmark:** the prototype of the entry above, 3 workers, three runs of (a) and (b), four of (c),
+  medians.
+- **Result:** one worker read 0.83 million records/s at 45 MiB; (a) read 1.78 million at 47 MiB, (b)
+  1.82 million at 46 MiB and (c) 1.10 million at 32 MiB. The runs of (b) spread from 1.49 to 1.88
+  million, so it is not faster than (a). (c) also took the most processor time, 2.7 µs for each record
+  against 1.9. On the server of the entry on read-ahead, with the settings chosen there, (a) read 1.18
+  million from 3 partitions with 3 workers, at 50 MiB, against 0.45 million at 48 MiB with one.
+- **Chosen:** (a): two to three times as fast as one worker for about the same memory, and the loop of
+  a pipeline stays as it is.
+
 ### Metrics for Prometheus: not set vs set vs set and scraped
 
 - **Date and version:** 2026-12-30, `0.1.0-rc.3` on top of commit `ef1ada6` (issue [#50](https://github.com/cetingokhan/dqstream/issues/50))

@@ -25,8 +25,11 @@ pub mod extras;
 mod filter;
 pub mod health;
 mod metrics;
+#[cfg(test)]
+mod moves;
 pub mod pipeline;
 mod profile;
+mod publisher;
 pub mod state;
 mod variables;
 
